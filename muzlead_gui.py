@@ -944,6 +944,8 @@ class MuzLeadApp:
             self.export_hint_var.set(f"Сохранено: {info['xlsx']}")
             self._append_log(f"Excel: {info['xlsx']}")
             self._append_log(f"CSV: {info['csv']}")
+            if info.get("sources_csv"):
+                self._append_log(f"Источники (CSV): {info['sources_csv']}")
             return info
         except Exception as exc:
             self.log.exception("Ошибка экспорта")
@@ -1081,9 +1083,13 @@ class MuzLeadApp:
             )
             self.last_export = info
             self.export_hint_var.set(f"Сохранено: {info['xlsx']}")
-            self._append_log(f"Сохранено: {info['xlsx']} (и CSV: {info['csv']})")
+            self._append_log(f"Сохранено: {info['xlsx']} (CSV: {info['csv']}; источники: {info.get('sources_csv', '')})")
             self._update_action_buttons()
-            messagebox.showinfo("Сохранено", f"Excel: {info['xlsx']}\nCSV: {info['csv']}", parent=self.root)
+            messagebox.showinfo(
+                "Сохранено",
+                f"Excel: {info['xlsx']}\nCSV: {info['csv']}\nИсточники CSV: {info.get('sources_csv', '')}",
+                parent=self.root,
+            )
         except Exception as exc:
             self.log.exception("Ошибка сохранения")
             messagebox.showerror("Не удалось сохранить", str(exc), parent=self.root)

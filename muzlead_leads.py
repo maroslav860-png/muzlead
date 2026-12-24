@@ -68,6 +68,10 @@ class Lead:
     opened_date: str = ""
     social_proof: list[str] = field(default_factory=list)
     contact_proof: list[str] = field(default_factory=list)
+    phone_sources: dict[str, list[str]] = field(default_factory=dict)
+    email_sources: dict[str, list[str]] = field(default_factory=dict)
+    website_sources: dict[str, list[str]] = field(default_factory=dict)
+    social_sources: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def points(self) -> int:
@@ -294,6 +298,15 @@ def lead_from_profile(profile: dict, city_alias: str, city_name: str,
         opened_date=opened_date,
     )
     lead.cities = [lead.city] if lead.city else []
+    card_source = f"2ГИС: {lead.url}" if lead.url else "2ГИС"
+    lead.phone_sources = {norm: [card_source] for norm in lead.phones_norm}
+    lead.email_sources = {email.lower(): [card_source] for email in lead.emails}
+    lead.website_sources = {site: [card_source] for site in lead.websites}
+    social_urls: list[str] = []
+    for url in lead.whatsapp + lead.telegram + lead.vk + lead.instagram + lead.other_social:
+        if url not in social_urls:
+            social_urls.append(url)
+    lead.social_sources = {url: [card_source] for url in social_urls}
     if lead.address:
         lead.addresses = [f"{lead.city}, {lead.address}" if lead.city else lead.address]
     elif lead.city:
@@ -405,6 +418,15 @@ class LeadRegistry:
         _dedupe_append(old.features, new.features, norm_text)
         _dedupe_append(old.social_proof, new.social_proof, str.lower)
         _dedupe_append(old.contact_proof, new.contact_proof, str.lower)
+        for attr in ("phone_sources", "email_sources", "website_sources", "social_sources"):
+            old_map = getattr(old, attr, None) or {}
+            new_map = getattr(new, attr, None) or {}
+            for key, sources in new_map.items():
+                dest = old_map.setdefault(key, [])
+                for source in sources or []:
+                    if source not in dest:
+                        dest.append(source)
+            setattr(old, attr, old_map)
         if len(old.features) > 12:
             old.features = old.features[:12]
         old.domains = []

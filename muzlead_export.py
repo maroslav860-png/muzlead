@@ -13,22 +13,113 @@ import xlsxwriter
 from muzlead_data import APP_NAME, CLIENT_COLUMNS, SECTORS, SECTOR_ORDER
 from muzlead_engine import SearchResult
 from muzlead_leads import Lead, sorted_leads
-from muzlead_utils import file_stamp, nice_phone_from_url, nice_website, now_stamp
-from muzlead_utils import format_date_ru
+from muzlead_social import label_for_platform, parse_social_url
+from muzlead_utils import (
+    file_stamp, format_date_ru, host_of, nice_phone_from_url, nice_website, now_stamp,
+)
 
 
 def _first(values: list[str]) -> str:
     return values[0] if values else ""
 
 
+SOCIAL_FIELD_LABELS = {
+    "whatsapp": "WhatsApp",
+    "telegram": "Telegram",
+    "vk": "ВКонтакте",
+    "instagram": "Instagram",
+    "other_social": "Соцсеть",
+}
+
+
+def _source_short(source: str) -> str:
+    value = (source or "").strip()
+    if value.startswith("2ГИС"):
+        return "2ГИС (карточка)"
+    if value.startswith("Сайт:"):
+        url = value.split(":", 1)[1].strip()
+        host = host_of(url) if url else ""
+        return f"Сайт: {host}" if host else "Сайт"
+    return value
+
+
+def _source_parts(source: str, fallback: str) -> tuple[str, str]:
+    value = (source or "").strip()
+    if value.startswith("2ГИС:"):
+        return "2ГИС (карточка)", value.split(":", 1)[1].strip() or fallback
+    if value.startswith("Сайт:"):
+        return "Сайт компании", value.split(":", 1)[1].strip() or fallback
+    return value or "Источник не указан", fallback
+
+
+def _source_texts(lead: Lead) -> tuple[str, str, str]:
+    """Три текстовых блока: источники телефонов, e-mail и соцсетей."""
+    fallback = f"2ГИС: {lead.url}" if lead.url else "2ГИС"
+    phone_lines: list[str] = []
+    for norm, phone in zip(lead.phones_norm, lead.phones):
+        srcs = lead.phone_sources.get(norm) or [fallback]
+        phone_lines.append(f"{phone} — " + ", ".join(_source_short(s) for s in srcs))
+    email_lines: list[str] = []
+    for email in lead.emails:
+        srcs = lead.email_sources.get(email.lower()) or [fallback]
+        email_lines.append(f"{email} — " + ", ".join(_source_short(s) for s in srcs))
+    social_lines: list[str] = []
+    for field, field_label in SOCIAL_FIELD_LABELS.items():
+        for url in getattr(lead, field, []) or []:
+            link = parse_social_url(url)
+            label = label_for_platform(link.platform) if link else field_label
+            srcs = lead.social_sources.get(url) or [fallback]
+            social_lines.append(f"{label} — " + ", ".join(_source_short(s) for s in srcs))
+    return "\n".join(phone_lines), "\n".join(email_lines), "\n".join(social_lines)
+
+
+def build_source_rows(leads: list[Lead]) -> list[list]:
+    """Строки листа «Источники контактов»: по строке на каждый контакт и источник."""
+    rows: list[list] = []
+
+    def add(idx: int, lead: Lead, ctype: str, value: str, source: str) -> None:
+        label, url = _source_parts(source, lead.url)
+        rows.append([idx, lead.brand, lead.city, ctype, value, label, url])
+
+    for idx, lead in enumerate(leads, 1):
+        fallback = f"2ГИС: {lead.url}" if lead.url else "2ГИС"
+        rows.append([
+            idx, lead.brand, lead.city, "Карточка компании",
+            "Название, адрес, рейтинг, отзывы, часы работы, особенности",
+            "2ГИС (карточка)", lead.url,
+        ])
+        for site in lead.websites:
+            for source in lead.website_sources.get(site) or [fallback]:
+                add(idx, lead, "Сайт", site, source)
+        for norm, phone in zip(lead.phones_norm, lead.phones):
+            for source in lead.phone_sources.get(norm) or [fallback]:
+                add(idx, lead, "Телефон", phone, source)
+        for email in lead.emails:
+            for source in lead.email_sources.get(email.lower()) or [fallback]:
+                add(idx, lead, "E-mail", email, source)
+        for field, field_label in SOCIAL_FIELD_LABELS.items():
+            for url in getattr(lead, field, []) or []:
+                link = parse_social_url(url)
+                ctype = label_for_platform(link.platform) if link else field_label
+                for source in lead.social_sources.get(url) or [fallback]:
+                    add(idx, lead, ctype, url, source)
+    return rows
+
+
 def lead_values(lead: Lead, number: int, multiline: bool = True) -> list:
     """Значения строки в порядке CLIENT_COLUMNS."""
     sep = "\n" if multiline else " | "
     extra_phones = "; ".join(lead.phones[1:])
+    phone_src, email_src, social_src = _source_texts(lead)
+    if not multiline:
+        phone_src = phone_src.replace("\n", sep)
+        email_src = email_src.replace("\n", sep)
+        social_src = social_src.replace("\n", sep)
     return [
         number,
         lead.priority_text,
         lead.brand,
+        "2ГИС (карточка)",
         lead.full_name,
         lead.sector["title"],
         lead.rubric,
@@ -46,6 +137,9 @@ def lead_values(lead: Lead, number: int, multiline: bool = True) -> list:
         sep.join(lead.other_social),
         "; ".join(lead.social_proof),
         "; ".join(lead.contact_proof),
+        phone_src,
+        email_src,
+        social_src,
         lead.rating if lead.rating is not None else "",
         lead.reviews,
         lead.points,
@@ -82,6 +176,17 @@ def write_csv(leads: list[Lead], path: str | Path) -> None:
         for i, lead in enumerate(leads, 1):
             values = lead_values(lead, i, multiline=False)
             writer.writerow([_csv_value(v) for v in values])
+
+
+SOURCE_COLUMNS = ["№", "Компания", "Город", "Тип контакта", "Значение", "Источник", "Ссылка на источник"]
+
+
+def write_sources_csv(leads: list[Lead], path: str | Path) -> None:
+    with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.writer(fh, delimiter=";", lineterminator="\r\n")
+        writer.writerow(SOURCE_COLUMNS)
+        for row in build_source_rows(leads):
+            writer.writerow([_csv_value(v) for v in row])
 
 
 def _estimate_lines(value, width: int) -> int:
@@ -230,6 +335,30 @@ def write_xlsx(result: SearchResult, path: str | Path) -> None:
 
     ws.set_default_row(22)
 
+    # ------------------------------------------------- «Источники контактов»
+    src_ws = wb.add_worksheet("Источники контактов")
+    src_ws.set_tab_color("#7A5C9E")
+    src_widths = [5, 28, 17, 20, 42, 18, 62]
+    for c_idx, (title, width) in enumerate(zip(SOURCE_COLUMNS, src_widths)):
+        src_ws.set_column(c_idx, c_idx, width)
+        src_ws.write(0, c_idx, title, header_fmt)
+    src_ws.set_row(0, 32)
+    src_ws.freeze_panes(1, 3)
+    src_rows = build_source_rows(leads)
+    src_ws.autofilter(0, 0, max(1, len(src_rows)), len(SOURCE_COLUMNS) - 1)
+    src_ws.set_landscape()
+    src_ws.fit_to_pages(1, 0)
+    src_ws.repeat_rows(0)
+    for r_idx, row in enumerate(src_rows, 1):
+        zebra = (r_idx % 2 == 0)
+        for c_idx, val in enumerate(row):
+            if c_idx == 0:
+                src_ws.write_number(r_idx, c_idx, int(val), fmt("int", zebra, False))
+            else:
+                src_ws.write_string(r_idx, c_idx, str(val), fmt("text", zebra, True))
+        lines = max(_estimate_lines(row[4], src_widths[4]), _estimate_lines(row[6], src_widths[6]))
+        src_ws.set_row(r_idx, min(60, max(20, lines * 14 + 4)))
+
     # --------------------------------------------------------- «Кому продавать»
     gs = wb.add_worksheet("Кому продавать")
     gs.set_tab_color("#C98B2E")
@@ -311,6 +440,9 @@ def write_xlsx(result: SearchResult, path: str | Path) -> None:
         ("Дата формирования", now_stamp()),
         ("Источник данных", "2ГИС (публичные карточки организаций). Поиск выполняется по обычным страницам сайта."),
         ("География", "Только Россия: справочник городов отфильтрован по country_code = ru, в карточках проверяется страна «Россия»."),
+        ("Источники данных",
+         "Карточка 2ГИС и официальный сайт компании. На листе «Источники контактов» для каждого телефона, e-mail, сайта и соцсети "
+         "указано, откуда он взят: 2ГИС (карточка) или сайт компании, со ссылкой на источник. В главном листе источники кратко указаны в колонках «Источник компании», «Источники: телефоны», «Источники: e-mail», «Источники: соцсети»."),
         ("Города", ", ".join(result.city_labels) or "—"),
         ("Сферы", "; ".join(result.sector_titles) or "—"),
         ("Фильтр «Новые открытия»",
@@ -391,4 +523,9 @@ def export_results(result: SearchResult, folder: str | Path | None = None,
     leads = sorted_leads(result.leads, by_newest=bool(getattr(result, "new_period", None)))
     write_xlsx(result, xlsx_path)
     write_csv(leads, csv_path)
-    return {"xlsx": str(xlsx_path), "csv": str(csv_path), "count": len(leads), "folder": str(folder)}
+    sources_csv_path = xlsx_path.with_name(f"{xlsx_path.stem}_источники.csv")
+    write_sources_csv(leads, sources_csv_path)
+    return {
+        "xlsx": str(xlsx_path), "csv": str(csv_path), "sources_csv": str(sources_csv_path),
+        "count": len(leads), "folder": str(folder),
+    }

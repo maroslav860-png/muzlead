@@ -71,6 +71,9 @@ class SiteData:
     links: set[str] = field(default_factory=set)
     phones: set[str] = field(default_factory=set)
     emails: set[str] = field(default_factory=set)
+    link_origin: dict[str, str] = field(default_factory=dict)
+    phone_origin: dict[str, str] = field(default_factory=dict)
+    email_origin: dict[str, str] = field(default_factory=dict)
 
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
@@ -549,11 +552,13 @@ class SocialVerifier:
                 email = _clean_email(href[7:].split("?", 1)[0])
                 if email:
                     data.emails.add(email)
+                    data.email_origin.setdefault(email, base_url)
                 continue
             if low.startswith("tel:"):
                 norm = normalize_phone(href[4:])
                 if norm:
                     data.phones.add(norm)
+                    data.phone_origin.setdefault(norm, base_url)
                 continue
             try:
                 absolute = urljoin(base_url, href)
@@ -562,11 +567,13 @@ class SocialVerifier:
             link = parse_social_url(absolute)
             if link:
                 data.links.add(link.canonical)
+                data.link_origin.setdefault(link.canonical, base_url)
 
         for m in EMAIL_RE.finditer(html):
             email = _clean_email(m.group(0))
             if email:
                 data.emails.add(email)
+                data.email_origin.setdefault(email, base_url)
         # телефоны ищем в видимом тексте, чтобы не ловить случайные числа из скриптов
         visible = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", html, flags=re.S | re.I)
         visible = re.sub(r"<[^>]+>", " ", visible)
@@ -574,6 +581,7 @@ class SocialVerifier:
             norm = normalize_phone(m.group(0))
             if norm:
                 data.phones.add(norm)
+                data.phone_origin.setdefault(norm, base_url)
 
     def _fetch_site_data(self, url: str) -> SiteData:
         with self._cache_lock:
@@ -624,6 +632,12 @@ class SocialVerifier:
             out.links |= data.links
             out.phones |= data.phones
             out.emails |= data.emails
+            for link in data.links:
+                out.link_origin.setdefault(link, data.link_origin.get(link, site))
+            for phone in data.phones:
+                out.phone_origin.setdefault(phone, data.phone_origin.get(phone, site))
+            for email in data.emails:
+                out.email_origin.setdefault(email, data.email_origin.get(email, site))
         return out
 
     def verify_lead(self, lead) -> dict:
@@ -648,6 +662,15 @@ class SocialVerifier:
         proof: list[str] = []
         checked = verified = rejected = 0
         lead_phones = set(getattr(lead, "phones_norm", []) or [])
+
+        def add_source(attr: str, key: str, source: str) -> None:
+            mapping = getattr(lead, attr, None)
+            if mapping is None:
+                mapping = {}
+                setattr(lead, attr, mapping)
+            values = mapping.setdefault(key, [])
+            if source and source not in values:
+                values.append(source)
 
         for link in unique:
             checked += 1
@@ -694,6 +717,14 @@ class SocialVerifier:
             setattr(lead, field, new_lists[field])
         lead.social_proof = proof
 
+        # Источник для каждой соцсети: карточка 2ГИС и/или сайт компании.
+        for canonical in site.links:
+            site_url = site.link_origin.get(canonical, "")
+            add_source("social_sources", canonical, f"Сайт: {site_url}" if site_url else "Сайт")
+        allowed_socials = {url for f in SOCIAL_FIELDS for url in new_lists[f]}
+        social_sources = getattr(lead, "social_sources", None) or {}
+        lead.social_sources = {k: v for k, v in social_sources.items() if k in allowed_socials}
+
         def add_contact_proof(text: str) -> None:
             current = list(getattr(lead, "contact_proof", []) or [])
             if text not in current:
@@ -702,13 +733,15 @@ class SocialVerifier:
 
         phones_added = 0
         for norm in sorted(site.phones):
-            if norm in lead.phones_norm:
-                continue
-            if len(lead.phones_norm) >= 8:
-                break
-            lead.phones_norm.append(norm)
-            lead.phones.append(format_phone(norm))
-            phones_added += 1
+            site_url = site.phone_origin.get(norm, "")
+            source = f"Сайт: {site_url}" if site_url else "Сайт"
+            if norm not in lead.phones_norm:
+                if len(lead.phones_norm) >= 8:
+                    continue
+                lead.phones_norm.append(norm)
+                lead.phones.append(format_phone(norm))
+                phones_added += 1
+            add_source("phone_sources", norm, source)
         if phones_added:
             add_contact_proof("Телефон: сайт компании")
 
@@ -717,10 +750,13 @@ class SocialVerifier:
         site_bases = {_base_domain(host_of(site)) for site in self._site_candidates(lead) if host_of(site)}
         brand_needles = set(_brand_tokens(lead)) | set(_brand_variants(lead))
         for email in sorted(site.emails):
+            site_url = site.email_origin.get(email, "")
+            source = f"Сайт: {site_url}" if site_url else "Сайт"
             if email in known_emails:
+                add_source("email_sources", email, source)
                 continue
             if len(getattr(lead, "emails", [])) >= 6:
-                break
+                continue
             local, _, domain = email.partition("@")
             relevant = _base_domain(domain) in site_bases
             if not relevant:
@@ -730,6 +766,7 @@ class SocialVerifier:
                 continue
             lead.emails.append(email)
             known_emails.add(email)
+            add_source("email_sources", email, source)
             emails_added += 1
         if emails_added:
             add_contact_proof("E-mail: сайт компании")
