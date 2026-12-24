@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.spec
+build/
+dist/
+work/
+smoke_out/
+.venv/
+venv/
+*.log
+assets/app.png
+release/Пример_*
+release/MuzLead-portable.zip
+.DS_Store
+Thumbs.db
