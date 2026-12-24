@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import csv
 import os
+import re
 from pathlib import Path
 
 import xlsxwriter
@@ -359,7 +360,7 @@ def write_xlsx(result: SearchResult, path: str | Path) -> None:
 
 
 def export_results(result: SearchResult, folder: str | Path | None = None,
-                   base_name: str | None = None) -> dict:
+                   base_name: str | None = None, overwrite: bool = False) -> dict:
     """Сохраняет XLSX и CSV. Возвращает пути и количество строк."""
     if folder is None:
         from muzlead_utils import results_dir
@@ -367,7 +368,8 @@ def export_results(result: SearchResult, folder: str | Path | None = None,
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     stem = base_name or f"клиенты_для_музыки_{file_stamp()}"
-    xlsx_path = _unique_path(folder, stem, ".xlsx")
+    stem = re.sub(r'[<>:"/\\|?*]+', "_", str(stem)).strip(" .") or f"клиенты_для_музыки_{file_stamp()}"
+    xlsx_path = (folder / f"{stem}.xlsx") if overwrite else _unique_path(folder, stem, ".xlsx")
     csv_path = xlsx_path.with_suffix(".csv")
     leads = sorted_leads(result.leads, by_newest=bool(getattr(result, "new_period", None)))
     write_xlsx(result, xlsx_path)

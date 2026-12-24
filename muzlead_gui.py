@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 import webbrowser
@@ -333,10 +334,10 @@ class MuzLeadApp:
 
         # 2. Сферы
         tk.Frame(inner, bg=PANEL, height=9).pack()
-        self._section_label(inner, "2. Кому предлагать музыку", "★ — высокий спрос")
+        self._section_label(inner, "2. Кому предлагать музыку", "★ — высокий спрос · ↓ листайте")
         sector_holder = tk.Frame(inner, bg=PANEL)
         sector_holder.pack(fill="x")
-        sector_canvas = tk.Canvas(sector_holder, bg=PANEL, highlightthickness=0, height=195)
+        sector_canvas = tk.Canvas(sector_holder, bg=PANEL, highlightthickness=0, height=220)
         sector_scroll = ttk.Scrollbar(sector_holder, orient="vertical", command=sector_canvas.yview)
         sector_canvas.configure(yscrollcommand=sector_scroll.set)
         sector_canvas.pack(side="left", fill="both", expand=True)
@@ -377,8 +378,12 @@ class MuzLeadApp:
                 font=("Segoe UI", 10), fg=INK, bg=PANEL, activebackground=PANEL,
                 activeforeground=INK, selectcolor="#FFFFFF", highlightthickness=0,
                 bd=0, anchor="w", justify="left", padx=0, pady=2, cursor="hand2",
+                wraplength=320,
             )
             cb.pack(fill="x", anchor="w")
+            cb.bind("<MouseWheel>", _on_wheel)
+            cb.bind("<Button-4>", _on_wheel)
+            cb.bind("<Button-5>", _on_wheel)
 
         # 3. Лимит и фильтры
         tk.Frame(inner, bg=PANEL, height=6).pack()
@@ -852,16 +857,8 @@ class MuzLeadApp:
             self._append_log(f"Поиск завершён. Уникальных компаний: {len(result.leads)}.")
 
         if has_leads:
-            try:
-                info = export_results(result)
-                self.last_export = info
-                self.export_hint_var.set(f"Сохранено: {info['xlsx']}")
-                self._append_log(f"Excel: {info['xlsx']}")
-                self._append_log(f"CSV: {info['csv']}")
-            except Exception as exc:
-                self.log.exception("Ошибка экспорта")
-                self._append_log(f"Не удалось сохранить Excel: {exc}")
-                self.last_export = None
+            # Даём пользователю назвать файл; при отмене сохраняем автоматически.
+            self._save_results_dialog(result)
         else:
             self.last_export = None
             self.export_hint_var.set("")
@@ -890,11 +887,67 @@ class MuzLeadApp:
         if has_leads:
             self._ask_open_file()
 
+    def _suggest_filename(self, result: SearchResult) -> str:
+        base = "клиенты_для_музыки"
+        cities = [c.get("name", "") for c in self.selected_cities.values() if c.get("name")]
+        if cities:
+            base += "_" + "_".join(cities[:2])
+            if len(cities) > 2:
+                base += "_и_др"
+        if getattr(result, "new_period", None) == "6m":
+            base += "_новые_6мес"
+        elif getattr(result, "new_period", None) == "1y":
+            base += "_новые_год"
+        base += "_" + datetime.now().strftime("%Y-%m-%d")
+        base = re.sub(r'[<>:"/\\|?*]+', "_", base).strip(" .")
+        return base or "клиенты_для_музыки"
+
+    def _save_results_dialog(self, result: SearchResult) -> dict | None:
+        """Диалог сохранения с возможностью назвать файл. При отмене — автосохранение."""
+        default_name = self._suggest_filename(result)
+        path = ""
+        try:
+            path = filedialog.asksaveasfilename(
+                parent=self.root,
+                title="Сохранить результаты в Excel",
+                initialdir=str(results_dir()),
+                initialfile=default_name + ".xlsx",
+                defaultextension=".xlsx",
+                filetypes=[("Excel", "*.xlsx")],
+            )
+        except Exception:
+            self.log.exception("Не удалось открыть диалог сохранения")
+            path = ""
+
+        try:
+            if path:
+                target = Path(path)
+                info = export_results(result, folder=str(target.parent), base_name=target.stem, overwrite=True)
+                self._append_log(f"Сохранено: {info['xlsx']}")
+            else:
+                self._append_log("Диалог сохранения закрыт — сохраняю автоматически в папку результатов.")
+                info = export_results(result)
+            self.last_export = info
+            self.export_hint_var.set(f"Сохранено: {info['xlsx']}")
+            self._append_log(f"Excel: {info['xlsx']}")
+            self._append_log(f"CSV: {info['csv']}")
+            return info
+        except Exception as exc:
+            self.log.exception("Ошибка экспорта")
+            self._append_log(f"Не удалось сохранить Excel: {exc}")
+            self.last_export = None
+            messagebox.showerror(
+                "Не удалось сохранить",
+                f"{exc}\n\nЗакройте файл, если он открыт в Excel, и попробуйте кнопку «Сохранить как…».",
+                parent=self.root,
+            )
+            return None
+
     def _ask_open_file(self) -> None:
         count = len(self.leads_by_uid)
         if self.last_export:
             msg = (
-                f"Поиск завершён. Уникальных компаний: {count}.\n\n"
+                f"Результаты готовы. Уникальных компаний: {count}.\n\n"
                 f"Excel сохранён:\n{self.last_export['xlsx']}\n\n"
                 "Открыть файл сейчас?"
             )
@@ -998,11 +1051,11 @@ class MuzLeadApp:
     def _save_as(self) -> None:
         if not self.current_result or not self.current_result.leads:
             return
-        initial = "клиенты_для_музыки.xlsx"
+        initial = self._suggest_filename(self.current_result) + ".xlsx"
         if self.last_export:
             initial = Path(self.last_export["xlsx"]).name
         path = filedialog.asksaveasfilename(
-            parent=self.root, title="Сохранить результаты",
+            parent=self.root, title="Сохранить результаты в Excel",
             initialdir=str(results_dir()), initialfile=initial,
             defaultextension=".xlsx", filetypes=[("Excel", "*.xlsx")],
         )
@@ -1010,8 +1063,9 @@ class MuzLeadApp:
             return
         try:
             target = Path(path)
-            info = export_results(self.current_result, folder=str(target.parent), base_name=target.stem)
-            # export_results добавляет суффикс, если файл существует; сохраняем инфо
+            info = export_results(
+                self.current_result, folder=str(target.parent), base_name=target.stem, overwrite=True,
+            )
             self.last_export = info
             self.export_hint_var.set(f"Сохранено: {info['xlsx']}")
             self._append_log(f"Сохранено: {info['xlsx']} (и CSV: {info['csv']})")
