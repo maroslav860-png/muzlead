@@ -22,6 +22,7 @@ from muzlead_data import (
 )
 from muzlead_engine import SearchEngine, SearchResult
 from muzlead_export import export_results
+from muzlead_storage import LeadStore
 from muzlead_utils import (
     app_data_dir, load_cities, resource_path, results_dir,
 )
@@ -85,6 +86,11 @@ class MuzLeadApp:
         self.last_export: dict | None = None
         self._searching = False
         self._closing = False
+        try:
+            self.store = LeadStore()
+        except Exception:
+            self.store = None
+            self.log.exception("Не удалось открыть накопленную базу")
 
         self.root.title(APP_TITLE)
         self.root.geometry("1320x860")
@@ -390,8 +396,10 @@ class MuzLeadApp:
         limit_head = tk.Frame(inner, bg=PANEL)
         limit_head.pack(fill="x", pady=(0, 5))
         tk.Label(limit_head, text="3. Лимит и фильтры", font=("Segoe UI", 11, "bold"), fg=INK, bg=PANEL).pack(side="left")
-        max_btn = self._button(limit_head, "Максимум: все сферы, 1000", self._apply_max_preset, kind="link", font_size=8)
-        max_btn.pack(side="right", pady=(1, 0))
+        huge_btn = self._button(limit_head, "Огромная база", self._apply_huge_preset, kind="link", font_size=8)
+        huge_btn.pack(side="right", pady=(1, 0))
+        max_btn = self._button(limit_head, "Максимум", self._apply_max_preset, kind="link", font_size=8)
+        max_btn.pack(side="right", padx=(0, 2), pady=(1, 0))
         limit_row = tk.Frame(inner, bg=PANEL)
         limit_row.pack(fill="x", pady=(0, 3))
         tk.Label(limit_row, text="Компаний на каждый город", font=("Segoe UI", 9), fg=INK, bg=PANEL).pack(side="left")
@@ -544,6 +552,8 @@ class MuzLeadApp:
         self.open_folder_btn.pack(side="left", padx=(6, 0))
         self.save_as_btn = self._button(actions, "Сохранить как…", self._save_as, kind="secondary", font_size=9)
         self.save_as_btn.pack(side="left", padx=(6, 0))
+        self.clear_db_btn = self._button(actions, "Очистить базу", self._clear_database, kind="secondary", font_size=9)
+        self.clear_db_btn.pack(side="left", padx=(6, 0))
         tk.Label(actions, textvariable=self.export_hint_var, font=("Segoe UI", 8), fg=MUTED, bg=BG).pack(side="right")
 
     # ------------------------------------------------------------- города
@@ -640,6 +650,35 @@ class MuzLeadApp:
             "Поиск может занять продолжительное время."
         )
 
+    def _apply_huge_preset(self) -> None:
+        if self._searching:
+            return
+        top = [c for c in self.cities if c.get("major")][:20] or self.cities[:20]
+        count = len(top)
+        if not messagebox.askyesno(
+            "Огромная база",
+            f"Будет выбрано {count} крупнейших городов, все 15 сфер и лимит 3000 компаний на город.\n\n"
+            "Это очень большой объём: поиск может идти часами и даже днями. "
+            "База накапливается в локальном файле, поэтому поиск можно остановить и продолжить позже — "
+            "уже найденные компании сохранятся.\n\nВключить огромный режим?",
+            parent=self.root,
+        ):
+            return
+        for sector in SECTORS:
+            self.sector_vars[sector["key"]].set(True)
+        self.limit_var.set("3000")
+        self.new_6m_var.set(False)
+        self.new_1y_var.set(False)
+        self.local_only_var.set(False)
+        self.selected_cities.clear()
+        for city in top:
+            self.selected_cities[city["alias"]] = city
+        self._refresh_selected_cities()
+        self._append_log(
+            f"Огромный режим: {count} крупнейших городов, все 15 сфер, лимит 3000 компаний на город. "
+            "База накапливается: можно остановить поиск и продолжить позже."
+        )
+
     def _on_new_6m(self) -> None:
         if self.new_6m_var.get():
             self.new_1y_var.set(False)
@@ -713,7 +752,7 @@ class MuzLeadApp:
         try:
             engine = SearchEngine(
                 cities, sector_keys, limit=limit, only_phone=only_phone,
-                local_only=local_only, new_period=new_period, stop_event=self.stop_event,
+                local_only=local_only, new_period=new_period, store=self.store, stop_event=self.stop_event,
                 emit=lambda kind, payload: self.q.put((kind, payload)),
                 prefer_browser=True,
             )
@@ -766,6 +805,8 @@ class MuzLeadApp:
         elif kind == "lead_update":
             self._handle_lead(payload.get("lead") or {}, new=False)
             self._update_stats_from_event(payload.get("stats"))
+        elif kind == "base_loaded":
+            self._handle_base_loaded(payload)
         elif kind == "done":
             self._on_done(payload.get("result"))
         elif kind == "fatal":
@@ -778,6 +819,28 @@ class MuzLeadApp:
         self.stat_vars["with_phone"].set(_fmt_int(stats.get("with_phone", 0)))
         self.stat_vars["cards_checked"].set(_fmt_int(stats.get("cards_checked", 0)))
         self.stat_vars["duplicates"].set(_fmt_int(stats.get("duplicates", 0)))
+
+    def _handle_base_loaded(self, payload: dict) -> None:
+        leads = payload.get("leads") or []
+        added = 0
+        for lead in leads:
+            try:
+                uid = int(lead.get("uid") or 0)
+            except Exception:
+                continue
+            if not uid:
+                continue
+            self.leads_by_uid[uid] = lead
+            if uid not in self.lead_order:
+                self.lead_order.append(uid)
+            idx = len(self.lead_order)
+            tags = ("odd" if idx % 2 == 0 else "even",)
+            try:
+                self.tree.insert("", "end", iid=str(uid), values=self._row_values(idx, lead), tags=tags)
+                added += 1
+            except Exception:
+                pass
+        self._update_stats_from_event(payload.get("stats"))
 
     def _handle_lead(self, lead: dict, new: bool) -> None:
         uid = int(lead.get("uid") or 0)
@@ -1093,6 +1156,44 @@ class MuzLeadApp:
         except Exception as exc:
             self.log.exception("Ошибка сохранения")
             messagebox.showerror("Не удалось сохранить", str(exc), parent=self.root)
+
+    def _clear_database(self) -> None:
+        if self._searching:
+            messagebox.showinfo("Идёт поиск", "Сначала остановите поиск, затем очистите базу.", parent=self.root)
+            return
+        if self.store is None:
+            messagebox.showwarning("База недоступна", "Не удалось открыть локальную базу.", parent=self.root)
+            return
+        try:
+            count = self.store.count()
+        except Exception:
+            count = 0
+        if not messagebox.askyesno(
+            "Очистить базу",
+            f"Удалить всю накопленную базу ({count} компаний)?\n\n"
+            "Сохранённые Excel- и CSV-файлы в папке результатов останутся на месте.",
+            parent=self.root,
+        ):
+            return
+        try:
+            self.store.clear()
+        except Exception as exc:
+            self.log.exception("Не удалось очистить базу")
+            messagebox.showerror("Не удалось очистить базу", str(exc), parent=self.root)
+            return
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        self.leads_by_uid.clear()
+        self.lead_order.clear()
+        self.current_result = None
+        self.last_export = None
+        for var in self.stat_vars.values():
+            var.set("0")
+        self.progress_var.set(0.0)
+        self.export_hint_var.set("")
+        self._update_action_buttons()
+        self.status_var.set("База очищена")
+        self._append_log("Накопленная база очищена. Сохранённые файлы не удалены.")
 
     # ------------------------------------------------------------- закрытие
     def _on_close(self) -> None:

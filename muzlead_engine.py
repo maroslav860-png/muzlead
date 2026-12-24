@@ -21,11 +21,12 @@ from muzlead_browser import (
     USER_AGENT, search_url,
 )
 from muzlead_data import SECTORS, SECTOR_BY_KEY
-from muzlead_leads import Lead, LeadRegistry, lead_from_profile, parse_contacts
+from muzlead_leads import Lead, LeadRegistry, lead_from_profile, parse_contacts, sorted_leads
 from muzlead_social import SocialVerifier
+from muzlead_storage import LeadStore
 from muzlead_utils import (
     brand_key, is_generic_brand, new_period_cutoff, parse_created_date,
-    parse_initial_state, parse_firm_profile,
+    norm_text, parse_initial_state, parse_firm_profile,
 )
 
 
@@ -97,6 +98,7 @@ class SearchEngine:
     def __init__(self, cities: list[dict], sector_keys: list[str], limit: int = 100,
                  only_phone: bool = True, local_only: bool = False,
                  new_period: str | None = None,
+                 store: LeadStore | None = None,
                  stop_event: threading.Event | None = None,
                  emit: Callable[[str, dict], None] | None = None,
                  prefer_browser: bool = True):
@@ -106,6 +108,7 @@ class SearchEngine:
         self.only_phone = bool(only_phone)
         self.local_only = bool(local_only)
         self.new_period = new_period if new_period in ("6m", "1y") else None
+        self.store = store
         self.cutoff_date = new_period_cutoff(self.new_period)
         self.stop_event = stop_event or threading.Event()
         self.emit = emit or (lambda *_: None)
@@ -123,6 +126,7 @@ class SearchEngine:
             "social_checked": 0, "social_verified": 0, "social_rejected": 0,
             "site_phones_added": 0, "site_emails_added": 0, "site_socials_added": 0,
             "site_websites_added": 0,
+            "base_loaded": 0,
         }
         self._log = logging.getLogger("muzlead.engine")
 
@@ -144,6 +148,22 @@ class SearchEngine:
             follow_redirects=True,
             limits=httpx.Limits(max_connections=12, max_keepalive_connections=8),
         )
+
+    def _save_store(self) -> None:
+        if self.store is None:
+            return
+        try:
+            self.store.save_leads(self.registry.leads)
+        except Exception as exc:
+            self._log.warning("Не удалось сохранить накопленную базу: %s", exc)
+
+    def _city_existing(self, city_name: str) -> int:
+        target = norm_text(city_name)
+        count = 0
+        for lead in self.registry.leads:
+            if norm_text(lead.city) == target or any(norm_text(c) == target for c in (lead.cities or [])):
+                count += 1
+        return count
 
     # ----------------------------------------------------------- marker layer
     def _markers_to_candidates(self, items: list[dict], query: str, sector: str) -> list[Candidate]:
@@ -366,6 +386,27 @@ class SearchEngine:
         try:
             self.http = self._make_http()
             self.social_verifier = SocialVerifier()
+            if self.store is not None:
+                try:
+                    existing = self.store.load_leads()
+                except Exception as exc:
+                    existing = []
+                    self._logline(f"Не удалось загрузить накопленную базу: {exc}")
+                if existing:
+                    self.registry.load_existing(existing)
+                    self.stats["base_loaded"] = len(existing)
+                    self._logline(f"Загружена накопленная база: {len(existing)} компаний.")
+                    ordered_existing = sorted_leads(existing)
+                    ui_leads = ordered_existing[:2000]
+                    self.emit(
+                        "base_loaded",
+                        {"leads": [l.display() for l in ui_leads], "stats": self._stats_view(), "total": len(existing)},
+                    )
+                    if len(existing) > len(ui_leads):
+                        self._logline(
+                            f"В таблице показаны первые {len(ui_leads)} из {len(existing)} компаний базы; "
+                            "в Excel попадут все."
+                        )
             if self.new_period:
                 period_text = "за последние 6 месяцев" if self.new_period == "6m" else "за последний год"
                 self._logline(
@@ -390,9 +431,6 @@ class SearchEngine:
             if not plan:
                 raise RuntimeError("Не выбрано ни одной сферы поиска")
             active_sectors = len({sec for _, sec in plan})
-            # Чтобы выбранные сферы были представлены равномерно, один запрос
-            # не может занять весь лимит города.
-            per_query_cap = max(1, math.ceil(self.limit / max(1, active_sectors)))
             total_cities = len(self.cities)
             for city_index, city in enumerate(self.cities):
                 if self._stopped():
@@ -402,6 +440,22 @@ class SearchEngine:
                 city_name = city.get("name") or alias
                 city_label = city.get("label") or city_name
                 city_added = 0
+                city_existing = self._city_existing(city_name)
+                if city_existing >= self.limit:
+                    self._logline(
+                        f"{city_label}: в накопленной базе уже {city_existing} компаний "
+                        f"(лимит {self.limit}) — перехожу к следующему городу."
+                    )
+                    self._status(
+                        f"{city_name}: в базе уже {city_existing} из {self.limit} — пропускаю",
+                        progress=(city_index + 1) / total_cities * 100, city=city_name,
+                    )
+                    continue
+                city_total = city_existing
+                city_remaining = max(1, self.limit - city_existing)
+                # Чтобы выбранные сферы были представлены равномерно, один запрос
+                # не может занять весь оставшийся лимит города.
+                city_per_query_cap = max(1, math.ceil(city_remaining / max(1, active_sectors)))
                 city_seen: set[str] = set()
                 fetched_branches: set[str] = set()
                 city_queries = 0
@@ -410,11 +464,11 @@ class SearchEngine:
                     if self._stopped():
                         stopped = True
                         break
-                    if city_added >= self.limit:
+                    if city_total >= self.limit:
                         break
-                    base_progress = (city_index + min(city_added / max(1, self.limit), 0.99)) / total_cities * 100
+                    base_progress = (city_index + min(city_total / max(1, self.limit), 0.99)) / total_cities * 100
                     self._status(
-                        f"{city_name} · «{query}» · брендов в городе: {city_added} из {self.limit}",
+                        f"{city_name} · «{query}» · компаний в городе: {city_total} из {self.limit}",
                         progress=base_progress, city=city_name, query=query,
                     )
                     try:
@@ -457,7 +511,7 @@ class SearchEngine:
                         if self._stopped():
                             stopped = True
                             break
-                        if city_added >= self.limit or added_this_query >= per_query_cap:
+                        if city_total >= self.limit or added_this_query >= city_per_query_cap:
                             break
                         batch = candidates[start:start + self.BATCH_SIZE]
                         futures = {executor.submit(self._fetch_firm, city, cand): cand for cand in batch}
@@ -466,11 +520,11 @@ class SearchEngine:
                             if self._stopped():
                                 stopped = True
                                 break
-                            if city_added >= self.limit:
+                            if city_total >= self.limit:
                                 # Лимит уже достигнут; остальные карточки этой пачки
                                 # не добавляем, чтобы не превышать запрошенное число.
                                 break
-                            if added_this_query >= per_query_cap:
+                            if added_this_query >= city_per_query_cap:
                                 break
                             try:
                                 lead, status = fut.result()
@@ -506,6 +560,7 @@ class SearchEngine:
                             action, stored = self.registry.add(lead)
                             if action == "new":
                                 city_added += 1
+                                city_total += 1
                                 added_this_query += 1
                                 self.stats["new_leads"] += 1
                                 self.emit("lead_new", {"lead": stored.display(), "stats": self._stats_view()})
@@ -525,18 +580,19 @@ class SearchEngine:
                         f"{city_name} · «{query}» ({mode_label}): карточек/маркеров {len(markers)}, "
                         f"новых компаний +{added_this_query}, объединено дублей {merged_this_query}."
                     )
-                    progress = (city_index + min(city_added / max(1, self.limit), 1.0)) / total_cities * 100
+                    self._save_store()
+                    progress = (city_index + min(city_total / max(1, self.limit), 1.0)) / total_cities * 100
                     self._status(
-                        f"{city_name} · «{query}» · брендов в городе: {city_added} из {self.limit}",
+                        f"{city_name} · «{query}» · компаний в городе: {city_total} из {self.limit}",
                         progress=progress, city=city_name, query=query,
                     )
-                    if city_added >= self.limit:
+                    if city_total >= self.limit:
                         break
                 if not stopped:
-                    if city_added < self.limit:
-                        self._logline(f"{city_label}: запросы закончились, найдено {city_added} уникальных компаний (лимит {self.limit}).")
+                    if city_total < self.limit:
+                        self._logline(f"{city_label}: запросы закончились, в городе {city_total} компаний (лимит {self.limit}), новых за запуск +{city_added}.")
                     else:
-                        self._logline(f"{city_label}: лимит {self.limit} уникальных компаний достигнут.")
+                        self._logline(f"{city_label}: лимит {self.limit} компаний достигнут, новых за запуск +{city_added}.")
                 if stopped:
                     break
                 self._status(
@@ -582,6 +638,7 @@ class SearchEngine:
         result.error = error
         result.duration_sec = time.time() - t0
         result.fallback_used = self.stats.get("fallback_queries", 0) > 0
+        self._save_store()
         return result
 
     def _stats_view(self) -> dict:

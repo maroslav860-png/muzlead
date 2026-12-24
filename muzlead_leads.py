@@ -330,6 +330,13 @@ class LeadRegistry:
     def _addr_key(self, lead: Lead) -> tuple[str, str, str]:
         return (lead.key, norm_text(lead.city), norm_text(lead.address))
 
+    def load_existing(self, leads: list[Lead]) -> None:
+        """Загружает ранее накопленные компании, сохраняя индексы дедупликации."""
+        for idx, lead in enumerate(leads, 1):
+            lead.uid = idx
+            self.leads.append(lead)
+            self._index(lead)
+
     def _index(self, lead: Lead) -> None:
         for oid in lead.org_ids:
             self.by_org[oid] = lead

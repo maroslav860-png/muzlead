@@ -462,6 +462,8 @@ def write_xlsx(result: SearchResult, path: str | Path) -> None:
         ("Дата отсечения", getattr(result, "cutoff_date", "") or "—"),
         ("Лимит компаний на город", str(result.limit)),
         ("Уникальных компаний в файле", str(len(leads))),
+        ("Загружено из накопленной базы", str(stats.get("base_loaded", 0))),
+        ("Новых за этот запуск", str(stats.get("new_leads", 0))),
         ("С телефоном", str(sum(1 for l in leads if l.phones))),
         ("Объединено дублей (точек/филиалов)", str(stats.get("duplicates_removed", 0))),
         ("Пропущено уже известных брендов", str(stats.get("skipped_known", 0))),
