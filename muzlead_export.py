@@ -36,6 +36,8 @@ def _source_short(source: str) -> str:
     value = (source or "").strip()
     if value.startswith("2ГИС"):
         return "2ГИС (карточка)"
+    if value.startswith("OpenStreetMap"):
+        return "OpenStreetMap"
     if value.startswith("Сайт:"):
         url = value.split(":", 1)[1].strip()
         host = host_of(url) if url else ""
@@ -45,6 +47,22 @@ def _source_short(source: str) -> str:
         host = host_of(url.strip()) if url.strip() else ""
         return f"{label.strip()}: {host}" if host else label.strip()
     return value
+
+
+def _company_sources(lead: Lead) -> list[str]:
+    sources = list(getattr(lead, "company_sources", []) or [])
+    if sources:
+        return sources
+    return [f"2ГИС: {lead.url}" if lead.url else "2ГИС"]
+
+
+def _company_source_text(lead: Lead) -> str:
+    labels = []
+    for source in _company_sources(lead):
+        label = _source_short(source)
+        if label and label not in labels:
+            labels.append(label)
+    return ", ".join(labels) or "2ГИС (карточка)"
 
 
 def _source_parts(source: str, fallback: str) -> tuple[str, str]:
@@ -95,11 +113,18 @@ def build_source_rows(leads: list[Lead]) -> list[list]:
 
     for idx, lead in enumerate(leads, 1):
         fallback = f"2ГИС: {lead.url}" if lead.url else "2ГИС"
-        rows.append([
-            idx, lead.brand, lead.city, "Карточка компании",
-            "Название, адрес, рейтинг, отзывы, часы работы, особенности",
-            "2ГИС (карточка)", lead.url,
-        ])
+        for source in _company_sources(lead):
+            label, url = _source_parts(source, lead.url)
+            if label == "2ГИС (карточка)":
+                ctype = "Карточка компании"
+                value = "Название, адрес, рейтинг, отзывы, часы работы, особенности"
+            elif label == "OpenStreetMap":
+                ctype = "Профиль OpenStreetMap"
+                value = "Название, адрес, телефон, сайт, соцсети, часы работы"
+            else:
+                ctype = "Профиль компании"
+                value = "Название, адрес, контакты"
+            rows.append([idx, lead.brand, lead.city, ctype, value, label, url])
         for site in lead.websites:
             for source in lead.website_sources.get(site) or [fallback]:
                 add(idx, lead, "Сайт", site, source)
@@ -131,7 +156,7 @@ def lead_values(lead: Lead, number: int, multiline: bool = True) -> list:
         number,
         lead.priority_text,
         lead.brand,
-        "2ГИС (карточка)",
+        _company_source_text(lead),
         lead.full_name,
         lead.sector["title"],
         lead.rubric,
@@ -286,7 +311,7 @@ def write_xlsx(result: SearchResult, path: str | Path) -> None:
 
     wrap_cols = {c[0]: c[2] for c in CLIENT_COLUMNS}
     widths = [c[1] for c in CLIENT_COLUMNS]
-    hyperlink_cols = {"Сайт", "WhatsApp", "Telegram", "ВКонтакте", "Instagram", "Ссылка на 2ГИС", "Другие соцсети"}
+    hyperlink_cols = {"Сайт", "WhatsApp", "Telegram", "ВКонтакте", "Instagram", "Ссылка на источник", "Другие соцсети"}
 
     for idx, lead in enumerate(leads):
         row = idx + 1
@@ -322,8 +347,8 @@ def write_xlsx(result: SearchResult, path: str | Path) -> None:
                         display = nice_website(url)
                     elif title in ("WhatsApp", "Telegram"):
                         display = nice_phone_from_url(url)
-                    elif title == "Ссылка на 2ГИС":
-                        display = "Открыть карточку в 2ГИС"
+                    elif title == "Ссылка на источник":
+                        display = "Открыть профиль OpenStreetMap" if "openstreetmap.org" in url else "Открыть карточку в 2ГИС"
                     else:
                         display = url.replace("https://", "").replace("http://", "").rstrip("/")
                     ws.write_url(row, col, url, fmt("link", zebra, True), string=display, tip=url)
@@ -453,8 +478,9 @@ def write_xlsx(result: SearchResult, path: str | Path) -> None:
         ("Источник данных", "2ГИС (публичные карточки организаций). Поиск выполняется по обычным страницам сайта."),
         ("География", "Только Россия: справочник городов отфильтрован по country_code = ru, в карточках проверяется страна «Россия»."),
         ("Источники данных",
-         "Карточка 2ГИС и официальный сайт компании. На листе «Источники контактов» для каждого телефона, e-mail, сайта и соцсети "
-         "указано, откуда он взят: 2ГИС (карточка) или сайт компании, со ссылкой на источник. В главном листе источники кратко указаны в колонках «Источник компании», «Источники: телефоны», «Источники: e-mail», «Источники: соцсети»."),
+         "Карточка 2ГИС, профиль OpenStreetMap, официальный сайт и публичные профили компании. На листе «Источники контактов» "
+         "для каждого телефона, e-mail, сайта и соцсети указано, откуда он взят, со ссылкой на источник. В главном листе "
+         "источники кратко указаны в колонках «Источник компании», «Источники: телефоны», «Источники: e-mail», «Источники: соцсети»."),
         ("Города", ", ".join(result.city_labels) or "—"),
         ("Сферы", "; ".join(result.sector_titles) or "—"),
         ("Фильтр «Новые открытия»",
@@ -481,6 +507,11 @@ def write_xlsx(result: SearchResult, path: str | Path) -> None:
         ("С сайтов/профилей добавлено e-mail", str(stats.get("site_emails_added", 0))),
         ("С сайтов/профилей добавлено соцсетей", str(stats.get("site_socials_added", 0))),
         ("Из профилей добавлено сайтов", str(stats.get("site_websites_added", 0))),
+        ("OpenStreetMap: запросов", str(stats.get("osm_queries", 0))),
+        ("OpenStreetMap: организаций с контактами", str(stats.get("osm_elements", 0))),
+        ("OpenStreetMap: новых компаний в базе", str(stats.get("osm_new", 0))),
+        ("OpenStreetMap: объединено с существующими", str(stats.get("osm_merged", 0))),
+        ("OpenStreetMap: ошибок запроса", str(stats.get("osm_failed", 0))),
         ("Время поиска, сек", str(round(result.duration_sec, 1))),
         ("Режим сбора",
          ("сортировка 2ГИС по новизне (без браузера)" if getattr(result, "new_period", None) else
@@ -505,6 +536,11 @@ def write_xlsx(result: SearchResult, path: str | Path) -> None:
          "ВКонтакте, Telegram, YouTube, MAX, Одноклассников дополнительно собираются телефоны, e-mail, сайты и ссылки на соцсети. "
          "Они добавляются в общие колонки, а на листе «Источники контактов» указано, что именно и из какого источника взято. "
          "Это увеличивает полноту контактов; при сомнении откройте ссылку на источник."),
+        ("Дополнительный источник OpenStreetMap",
+         "Независимый от 2ГИС открытый справочник. Через бесплатный Overpass API запрашиваются организации с контактами "
+         "по выбранным сферам и городу. Новые компании добавляются сверх лимита 2ГИС, источник указывается как OpenStreetMap "
+         "со ссылкой на профиль. При недоступности Overpass поиск продолжается без него. Для фильтра «Новые открытия» "
+         "OpenStreetMap не используется."),
         ("Сортировка в фильтре «Новые»", "Самые свежие даты — сверху; внутри одного периода используется обычный порядок по приоритету сфер."),
         ("Что проверить перед звонком",
          "Откройте карточку по ссылке: телефон, график и статус заведения могли измениться. "

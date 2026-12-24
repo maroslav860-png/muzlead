@@ -66,6 +66,7 @@ class MuzLeadApp:
         self.limit_var = tk.StringVar(value=str(DEFAULT_LIMIT))
         self.only_phone_var = tk.BooleanVar(value=True)
         self.local_only_var = tk.BooleanVar(value=False)
+        self.osm_var = tk.BooleanVar(value=True)
         self.new_6m_var = tk.BooleanVar(value=False)
         self.new_1y_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Готово к запуску")
@@ -145,6 +146,7 @@ class MuzLeadApp:
         self.limit_var.set(str(max(1, min(3000, limit))))
         self.only_phone_var.set(bool(data.get("only_phone", True)))
         self.local_only_var.set(bool(data.get("local_only", False)))
+        self.osm_var.set(bool(data.get("osm", True)))
         n6 = bool(data.get("new_6m", False))
         ny = bool(data.get("new_1y", False)) and not n6
         self.new_6m_var.set(n6)
@@ -157,6 +159,7 @@ class MuzLeadApp:
             "limit": self._limit_value() or DEFAULT_LIMIT,
             "only_phone": bool(self.only_phone_var.get()),
             "local_only": bool(self.local_only_var.get()),
+            "osm": bool(self.osm_var.get()),
             "new_6m": bool(self.new_6m_var.get()),
             "new_1y": bool(self.new_1y_var.get()),
         }
@@ -343,7 +346,7 @@ class MuzLeadApp:
         self._section_label(inner, "2. Кому предлагать музыку", "★ — высокий спрос · ↓ листайте")
         sector_holder = tk.Frame(inner, bg=PANEL)
         sector_holder.pack(fill="x")
-        sector_canvas = tk.Canvas(sector_holder, bg=PANEL, highlightthickness=0, height=220)
+        sector_canvas = tk.Canvas(sector_holder, bg=PANEL, highlightthickness=0, height=198)
         sector_scroll = ttk.Scrollbar(sector_holder, orient="vertical", command=sector_canvas.yview)
         sector_canvas.configure(yscrollcommand=sector_scroll.set)
         sector_canvas.pack(side="left", fill="both", expand=True)
@@ -425,6 +428,13 @@ class MuzLeadApp:
             padx=0, pady=1, cursor="hand2",
         )
         cb_local.pack(anchor="w")
+        cb_osm = tk.Checkbutton(
+            inner, text="Добавлять OpenStreetMap (доп. источник)", variable=self.osm_var,
+            font=("Segoe UI", 9), fg=INK, bg=PANEL, activebackground=PANEL,
+            selectcolor="#FFFFFF", highlightthickness=0, bd=0, anchor="w",
+            padx=0, pady=1, cursor="hand2",
+        )
+        cb_osm.pack(anchor="w")
 
         new_row = tk.Frame(inner, bg=PANEL)
         new_row.pack(fill="x", pady=(2, 0))
@@ -455,7 +465,7 @@ class MuzLeadApp:
         self._set_button_enabled(self.stop_btn, False)
         tk.Label(
             inner,
-            text="Источник: 2ГИС · только Россия · без повторов и филиалов. «Новые открытия» — по дате карточки в 2ГИС.",
+            text="Источники: 2ГИС и OpenStreetMap · только Россия · без повторов. «Новые открытия» — по дате карточки в 2ГИС.",
             font=("Segoe UI", 8), fg=MUTED, bg=PANEL, wraplength=345, justify="left",
         ).pack(anchor="w", pady=(6, 0))
 
@@ -645,6 +655,7 @@ class MuzLeadApp:
         for sector in SECTORS:
             self.sector_vars[sector["key"]].set(True)
         self.limit_var.set("1000")
+        self.osm_var.set(True)
         self._append_log(
             "Максимальный режим: выбраны все 15 сфер, лимит 1000 компаний на город. "
             "Поиск может занять продолжительное время."
@@ -670,6 +681,7 @@ class MuzLeadApp:
         self.new_6m_var.set(False)
         self.new_1y_var.set(False)
         self.local_only_var.set(False)
+        self.osm_var.set(True)
         self.selected_cities.clear()
         for city in top:
             self.selected_cities[city["alias"]] = city
@@ -727,6 +739,7 @@ class MuzLeadApp:
         cities = list(self.selected_cities.values())
         only_phone = bool(self.only_phone_var.get())
         local_only = bool(self.local_only_var.get())
+        osm_enabled = bool(self.osm_var.get())
         new_period = None
         if self.new_6m_var.get():
             new_period = "6m"
@@ -743,16 +756,17 @@ class MuzLeadApp:
         )
         self.worker = threading.Thread(
             target=self._worker_run,
-            args=(cities, sector_keys, limit, only_phone, local_only, new_period),
+            args=(cities, sector_keys, limit, only_phone, local_only, new_period, osm_enabled),
             name="muzlead-search", daemon=True,
         )
         self.worker.start()
 
-    def _worker_run(self, cities, sector_keys, limit, only_phone, local_only, new_period=None) -> None:
+    def _worker_run(self, cities, sector_keys, limit, only_phone, local_only, new_period=None, osm_enabled=True) -> None:
         try:
             engine = SearchEngine(
                 cities, sector_keys, limit=limit, only_phone=only_phone,
-                local_only=local_only, new_period=new_period, store=self.store, stop_event=self.stop_event,
+                local_only=local_only, new_period=new_period, store=self.store,
+                osm_enabled=bool(osm_enabled), stop_event=self.stop_event,
                 emit=lambda kind, payload: self.q.put((kind, payload)),
                 prefer_browser=True,
             )

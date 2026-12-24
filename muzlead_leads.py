@@ -68,6 +68,8 @@ class Lead:
     opened_date: str = ""
     social_proof: list[str] = field(default_factory=list)
     contact_proof: list[str] = field(default_factory=list)
+    source_name: str = "2ГИС"
+    company_sources: list[str] = field(default_factory=list)
     phone_sources: dict[str, list[str]] = field(default_factory=dict)
     email_sources: dict[str, list[str]] = field(default_factory=dict)
     website_sources: dict[str, list[str]] = field(default_factory=dict)
@@ -299,6 +301,8 @@ def lead_from_profile(profile: dict, city_alias: str, city_name: str,
     )
     lead.cities = [lead.city] if lead.city else []
     card_source = f"2ГИС: {lead.url}" if lead.url else "2ГИС"
+    lead.source_name = "2ГИС"
+    lead.company_sources = [card_source]
     lead.phone_sources = {norm: [card_source] for norm in lead.phones_norm}
     lead.email_sources = {email.lower(): [card_source] for email in lead.emails}
     lead.website_sources = {site: [card_source] for site in lead.websites}
@@ -425,6 +429,7 @@ class LeadRegistry:
         _dedupe_append(old.features, new.features, norm_text)
         _dedupe_append(old.social_proof, new.social_proof, str.lower)
         _dedupe_append(old.contact_proof, new.contact_proof, str.lower)
+        _dedupe_append(old.company_sources, new.company_sources)
         for attr in ("phone_sources", "email_sources", "website_sources", "social_sources"):
             old_map = getattr(old, attr, None) or {}
             new_map = getattr(new, attr, None) or {}

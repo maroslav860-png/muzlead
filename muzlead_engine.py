@@ -24,6 +24,7 @@ from muzlead_data import SECTORS, SECTOR_BY_KEY
 from muzlead_leads import Lead, LeadRegistry, lead_from_profile, parse_contacts, sorted_leads
 from muzlead_social import SocialVerifier
 from muzlead_storage import LeadStore
+from muzlead_osm import OsmClient, build_query, city_bbox, elements_to_leads
 from muzlead_utils import (
     brand_key, is_generic_brand, new_period_cutoff, parse_created_date,
     norm_text, parse_initial_state, parse_firm_profile,
@@ -99,6 +100,7 @@ class SearchEngine:
                  only_phone: bool = True, local_only: bool = False,
                  new_period: str | None = None,
                  store: LeadStore | None = None,
+                 osm_enabled: bool = False,
                  stop_event: threading.Event | None = None,
                  emit: Callable[[str, dict], None] | None = None,
                  prefer_browser: bool = True):
@@ -109,6 +111,8 @@ class SearchEngine:
         self.local_only = bool(local_only)
         self.new_period = new_period if new_period in ("6m", "1y") else None
         self.store = store
+        self.osm_enabled = bool(osm_enabled)
+        self.osm_client: OsmClient | None = None
         self.cutoff_date = new_period_cutoff(self.new_period)
         self.stop_event = stop_event or threading.Event()
         self.emit = emit or (lambda *_: None)
@@ -127,6 +131,8 @@ class SearchEngine:
             "site_phones_added": 0, "site_emails_added": 0, "site_socials_added": 0,
             "site_websites_added": 0,
             "base_loaded": 0,
+            "osm_queries": 0, "osm_elements": 0, "osm_new": 0, "osm_merged": 0,
+            "osm_failed": 0, "osm_skipped": 0,
         }
         self._log = logging.getLogger("muzlead.engine")
 
@@ -164,6 +170,82 @@ class SearchEngine:
             if norm_text(lead.city) == target or any(norm_text(c) == target for c in (lead.cities or [])):
                 count += 1
         return count
+
+    def _import_osm_city(self, city: dict, city_name: str, city_label: str) -> None:
+        if not self.osm_enabled or self.osm_client is None or self._stopped():
+            return
+        if self.new_period:
+            if self.stats.get("osm_skipped", 0) == 0:
+                self._logline(
+                    "OpenStreetMap пропущен: у его организаций нет даты открытия 2ГИС, "
+                    "поэтому фильтр «Новые открытия» к нему неприменим."
+                )
+            self.stats["osm_skipped"] += 1
+            return
+        bbox = city_bbox(city)
+        elements: list[dict] = []
+        for start in range(0, len(self.sector_keys), 4):
+            if self._stopped():
+                return
+            chunk = self.sector_keys[start:start + 4]
+            query = build_query(chunk, bbox)
+            if not query:
+                continue
+            self._logline(f"OpenStreetMap: запрашиваю {city_label} ({', '.join(chunk)})…")
+            found, err = self.osm_client.fetch(query)
+            self.stats["osm_queries"] += 1
+            if err:
+                self.stats["osm_failed"] += 1
+                if err == "остановлено":
+                    return
+                self._logline(f"OpenStreetMap: запрос не удался ({err}).")
+                continue
+            elements.extend(found)
+        if not elements:
+            if self.stats.get("osm_failed"):
+                self._logline(
+                    "OpenStreetMap сейчас недоступен или не вернул данные — продолжаю поиск без него."
+                )
+            else:
+                self._logline("OpenStreetMap: организаций с контактами не найдено (0).")
+            return
+        self.stats["osm_elements"] += len(elements)
+        leads = elements_to_leads(elements, city, self.sector_keys, self.only_phone)
+        leads.sort(key=lambda l: (0 if l.phones else 1, norm_text(l.brand)))
+        cap = max(5, min(self.limit // 2, 1000))
+        added = merged = 0
+        for lead in leads:
+            if self._stopped() or added >= cap:
+                break
+            if self.only_phone and not lead.phones:
+                continue
+            try:
+                self.social_verifier.verify_lead(lead)
+            except Exception:
+                self._log.exception("Ошибка проверки контактов OpenStreetMap")
+            if self.only_phone and not lead.phones:
+                continue
+            if not (lead.phones or lead.emails or lead.websites or lead.whatsapp
+                    or lead.telegram or lead.vk or lead.instagram or lead.other_social):
+                continue
+            try:
+                action, saved = self.registry.add(lead)
+            except Exception:
+                continue
+            if action == "new":
+                added += 1
+                self.stats["new_leads"] += 1
+                self.stats["osm_new"] += 1
+                self.emit("lead_new", {"lead": saved.display(), "stats": self._stats_view()})
+            elif action == "merged":
+                merged += 1
+                self.stats["osm_merged"] += 1
+                self.emit("lead_update", {"lead": saved.display(), "stats": self._stats_view()})
+        self._logline(
+            f"OpenStreetMap · {city_label}: организаций с контактами {len(leads)}, "
+            f"новых +{added}, объединено с базой {merged}."
+        )
+        self._save_store()
 
     # ----------------------------------------------------------- marker layer
     def _markers_to_candidates(self, items: list[dict], query: str, sector: str) -> list[Candidate]:
@@ -386,6 +468,8 @@ class SearchEngine:
         try:
             self.http = self._make_http()
             self.social_verifier = SocialVerifier()
+            if self.osm_enabled:
+                self.osm_client = OsmClient(stop_event=self.stop_event, log=self._log)
             if self.store is not None:
                 try:
                     existing = self.store.load_leads()
@@ -593,6 +677,8 @@ class SearchEngine:
                         self._logline(f"{city_label}: запросы закончились, в городе {city_total} компаний (лимит {self.limit}), новых за запуск +{city_added}.")
                     else:
                         self._logline(f"{city_label}: лимит {self.limit} компаний достигнут, новых за запуск +{city_added}.")
+                if not stopped and self.osm_enabled:
+                    self._import_osm_city(city, city_name, city_label)
                 if stopped:
                     break
                 self._status(
@@ -632,6 +718,9 @@ class SearchEngine:
                     self.http.close()
                 except Exception:
                     pass
+            if self.osm_client is not None:
+                self.osm_client.close()
+                self.osm_client = None
         result.leads = list(self.registry.leads)
         result.stats = dict(self.stats)
         result.stopped = stopped
