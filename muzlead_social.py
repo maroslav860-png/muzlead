@@ -42,6 +42,19 @@ PLATFORM_LABELS = {
 
 SOCIAL_FIELDS = ("whatsapp", "telegram", "vk", "instagram", "other_social")
 
+SKIP_SITE_HOSTS = {
+    "yclients.com", "dikidi.net", "dikidi.ru", "2gis.ru", "link.2gis.ru",
+    "tilda.ws", "wa.me", "t.me", "telegram.me", "vk.com", "vk.ru",
+    "instagram.com", "facebook.com", "youtube.com", "max.ru", "ok.ru",
+    "tiktok.com", "whatsapp.com", "yandex.ru", "avito.ru", "wildberries.ru",
+    "ozon.ru", "sber.me", "dzen.ru", "rutube.ru",
+}
+
+SHORTENER_HOSTS = {
+    "clck.ru", "bit.ly", "goo.gl", "tinyurl.com", "vk.cc", "ya.cc", "t.co",
+    "is.gd", "cutt.ly", "shorturl.at", "u.to", "qps.ru",
+}
+
 YOUTUBE_COOKIES = {
     "CONSENT": "YES+cb.20210328-17-p0.en+FX+123",
     "SOCS": "CAI",
@@ -64,6 +77,10 @@ class PageData:
     final_url: str
     identity: str
     tokens: set[str] = field(default_factory=set)
+    phones: set[str] = field(default_factory=set)
+    emails: set[str] = field(default_factory=set)
+    websites: set[str] = field(default_factory=set)
+    socials: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -78,6 +95,7 @@ class SiteData:
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 PHONE_RE = re.compile(r"(?<!\d)(?:\+7|8)[\s\-\(\)]*\d{3}[\s\-\)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?!\d)")
+URL_RE = re.compile(r'https?://[^\s<>"\']+', re.I)
 
 
 def _clean_email(raw: str) -> str:
@@ -94,6 +112,84 @@ def _clean_email(raw: str) -> str:
     if local.startswith("u002f") or len(e) > 100:
         return ""
     return e
+
+
+def _is_acceptable_website(url: str) -> bool:
+    host = host_of(clean_url(url))
+    if not host or "." not in host:
+        return False
+    if any(host == h or host.endswith("." + h) for h in SKIP_SITE_HOSTS):
+        return False
+    if any(host == h or host.endswith("." + h) for h in SHORTENER_HOSTS):
+        return False
+    return True
+
+
+def _meta_description(html: str) -> str:
+    parts: list[str] = []
+    for m in re.finditer(r"<meta\b[^>]*>", html or "", re.I):
+        attrs = _tag_attrs(m.group(0))
+        name = (attrs.get("property") or attrs.get("name") or "").strip().lower()
+        if name in ("og:description", "description", "twitter:description"):
+            content = attrs.get("content") or ""
+            if content:
+                parts.append(_strip_tags(html_lib.unescape(content)))
+    return " ".join(parts)
+
+
+def _extract_contacts_from_text(text: str, result: dict) -> dict:
+    plain = _strip_tags(html_lib.unescape(text or ""))
+    for m in PHONE_RE.finditer(plain):
+        norm = normalize_phone(m.group(0))
+        if norm:
+            result["phones"].add(norm)
+    for m in EMAIL_RE.finditer(plain):
+        email = _clean_email(m.group(0))
+        if email:
+            result["emails"].add(email)
+    for m in URL_RE.finditer(plain):
+        url = clean_url(m.group(0).rstrip(".,;:!?)]}»\"'"))
+        link = parse_social_url(url)
+        if link:
+            result["socials"].add(link.canonical)
+        elif _is_acceptable_website(url):
+            result["websites"].add(url)
+    return result
+
+
+def _extract_page_contacts(html: str, platform: str) -> dict:
+    result = {"phones": set(), "emails": set(), "websites": set(), "socials": set()}
+    html = html or ""
+    if platform == "vk":
+        for m in re.finditer(r'"phone"\s*:\s*"([^"]{5,50})"', html):
+            norm = normalize_phone(html_lib.unescape(m.group(1)))
+            if norm:
+                result["phones"].add(norm)
+        for m in re.finditer(r'"email"\s*:\s*"([^"]{5,150})"', html):
+            email = _clean_email(html_lib.unescape(m.group(1)))
+            if email and "vk-portal" not in email and "stacks.vk" not in email:
+                result["emails"].add(email)
+        for m in re.finditer(r'"site"\s*:\s*"((?:\\.|[^"\\]){3,300})"', html):
+            raw = m.group(1)
+            try:
+                value = json.loads('"' + raw + '"')
+            except Exception:
+                value = raw.replace("\\/", "/")
+            value = html_lib.unescape(str(value)).strip()
+            if not value:
+                continue
+            link = parse_social_url(value)
+            if link:
+                result["socials"].add(link.canonical)
+            else:
+                url = clean_url(value)
+                if _is_acceptable_website(url):
+                    result["websites"].add(url)
+    else:
+        desc = _meta_description(html)
+        if desc:
+            _extract_contacts_from_text(desc, result)
+    return result
 
 
 def label_for_platform(platform: str) -> str:
@@ -485,12 +581,19 @@ class SocialVerifier:
             cookies = YOUTUBE_COOKIES if platform == "youtube" else None
             resp = self.client.get(url, cookies=cookies)
             identity, tokens = _identity_text(resp.text, platform) if resp.status_code == 200 else ("", set())
+            extra = _extract_page_contacts(resp.text, platform) if resp.status_code == 200 else {
+                "phones": set(), "emails": set(), "websites": set(), "socials": set(),
+            }
             page = PageData(
                 ok=(resp.status_code == 200),
                 status=resp.status_code,
                 final_url=str(resp.url),
                 identity=identity,
                 tokens=tokens,
+                phones=extra["phones"],
+                emails=extra["emails"],
+                websites=extra["websites"],
+                socials=extra["socials"],
             )
         except Exception:
             page = PageData(False, 0, url, "")
@@ -517,19 +620,12 @@ class SocialVerifier:
         return False
 
     def _site_candidates(self, lead) -> list[str]:
-        skip_hosts = {
-            "yclients.com", "dikidi.net", "dikidi.ru", "2gis.ru", "link.2gis.ru",
-            "tilda.ws", "wa.me", "t.me", "telegram.me", "vk.com", "vk.ru",
-            "instagram.com", "facebook.com", "youtube.com", "max.ru", "ok.ru",
-            "tiktok.com", "whatsapp.com", "yandex.ru", "avito.ru", "wildberries.ru",
-            "ozon.ru", "sber.me", "dzen.ru", "rutube.ru",
-        }
         result: list[str] = []
         for site in getattr(lead, "websites", []) or []:
             host = host_of(site)
             if not host:
                 continue
-            if any(host == h or host.endswith("." + h) for h in skip_hosts):
+            if any(host == h or host.endswith("." + h) for h in SKIP_SITE_HOSTS):
                 continue
             if site not in result:
                 result.append(site)
@@ -594,9 +690,10 @@ class SocialVerifier:
             if resp.status_code == 200 and "html" in (resp.headers.get("content-type", "").lower()):
                 base = str(resp.url)
                 self._parse_site_page(resp.text, base, data)
-                # Ищем страницу контактов на том же домене и забираем её тоже.
+                # Ищем страницы контактов/о компании на том же домене и забираем их.
                 base_host = host_of(base)
                 contact_urls: list[str] = []
+                about_urls: list[str] = []
                 for m in re.finditer(r'''href\s*=\s*["']([^"']+)["']''', resp.text, re.I):
                     href = html_lib.unescape(m.group(1).strip())
                     if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
@@ -608,11 +705,20 @@ class SocialVerifier:
                     if host_of(absolute) != base_host:
                         continue
                     path = urlparse(absolute).path.lower()
+                    clean = absolute.split("#", 1)[0]
+                    if clean.rstrip("/") == base.rstrip("/"):
+                        continue
                     if any(x in path for x in ("contact", "kontakt", "kontakti", "contacts", "kontakty", "svyaz", "feedback")):
-                        clean = absolute.split("#", 1)[0]
-                        if clean.rstrip("/") != base.rstrip("/") and clean not in contact_urls:
+                        if clean not in contact_urls:
                             contact_urls.append(clean)
-                for cu in contact_urls[:2]:
+                    elif any(x in path for x in ("about", "o-kompanii", "o_kompanii", "company", "o-nas", "o_nas")):
+                        if clean not in about_urls:
+                            about_urls.append(clean)
+                # Если ссылки на контакты нет, пробуем типовые адреса.
+                if not contact_urls:
+                    for suffix in ("contacts", "kontakty", "contact"):
+                        contact_urls.append(urljoin(base, "/" + suffix))
+                for cu in (contact_urls + about_urls)[:3]:
                     try:
                         r2 = self.client.get(cu)
                         if r2.status_code == 200 and "html" in (r2.headers.get("content-type", "").lower()):
@@ -672,6 +778,17 @@ class SocialVerifier:
             if source and source not in values:
                 values.append(source)
 
+        verified_pages: list[tuple[SocialLink, PageData]] = []
+        site_bases = {_base_domain(host_of(s)) for s in self._site_candidates(lead) if host_of(s)}
+        brand_needles = set(_brand_tokens(lead)) | set(_brand_variants(lead))
+
+        def email_relevant(email: str) -> bool:
+            local, _, domain = email.partition("@")
+            if _base_domain(domain) in site_bases:
+                return True
+            local_compact = re.sub(r"[^0-9a-zа-я]+", "", local.lower().replace("ё", "е"))
+            return any(len(n) >= 4 and (n in local_compact or n in domain) for n in brand_needles)
+
         for link in unique:
             checked += 1
             method = ""
@@ -685,6 +802,7 @@ class SocialVerifier:
                 page = self._fetch_page(link.canonical, link.platform)
                 if self._page_matches(lead, page):
                     method = "страница компании"
+                    verified_pages.append((link, page))
             if not method and link.canonical in site.links:
                 method = "сайт компании"
             if method:
@@ -713,17 +831,10 @@ class SocialVerifier:
                 verified += 1
                 socials_added += 1
 
-        for field in SOCIAL_FIELDS:
-            setattr(lead, field, new_lists[field])
-        lead.social_proof = proof
-
         # Источник для каждой соцсети: карточка 2ГИС и/или сайт компании.
         for canonical in site.links:
             site_url = site.link_origin.get(canonical, "")
             add_source("social_sources", canonical, f"Сайт: {site_url}" if site_url else "Сайт")
-        allowed_socials = {url for f in SOCIAL_FIELDS for url in new_lists[f]}
-        social_sources = getattr(lead, "social_sources", None) or {}
-        lead.social_sources = {k: v for k, v in social_sources.items() if k in allowed_socials}
 
         def add_contact_proof(text: str) -> None:
             current = list(getattr(lead, "contact_proof", []) or [])
@@ -747,8 +858,6 @@ class SocialVerifier:
 
         emails_added = 0
         known_emails = {e.lower() for e in getattr(lead, "emails", [])}
-        site_bases = {_base_domain(host_of(site)) for site in self._site_candidates(lead) if host_of(site)}
-        brand_needles = set(_brand_tokens(lead)) | set(_brand_variants(lead))
         for email in sorted(site.emails):
             site_url = site.email_origin.get(email, "")
             source = f"Сайт: {site_url}" if site_url else "Сайт"
@@ -757,12 +866,7 @@ class SocialVerifier:
                 continue
             if len(getattr(lead, "emails", [])) >= 6:
                 continue
-            local, _, domain = email.partition("@")
-            relevant = _base_domain(domain) in site_bases
-            if not relevant:
-                local_compact = re.sub(r"[^0-9a-zа-я]+", "", local.lower().replace("ё", "е"))
-                relevant = any(len(n) >= 4 and (n in local_compact or n in domain) for n in brand_needles)
-            if not relevant:
+            if not email_relevant(email):
                 continue
             lead.emails.append(email)
             known_emails.add(email)
@@ -771,8 +875,68 @@ class SocialVerifier:
         if emails_added:
             add_contact_proof("E-mail: сайт компании")
 
+        # Контакты из проверенных публичных профилей (ВКонтакте, Telegram, MAX, ОК).
+        page_phones_added = 0
+        page_emails_added = 0
+        websites_added = 0
+        for link, page in verified_pages:
+            source = f"{label_for_platform(link.platform)}: {link.canonical}"
+            for norm in sorted(page.phones):
+                if norm not in lead.phones_norm:
+                    if len(lead.phones_norm) >= 10:
+                        continue
+                    lead.phones_norm.append(norm)
+                    lead.phones.append(format_phone(norm))
+                    phones_added += 1
+                    page_phones_added += 1
+                add_source("phone_sources", norm, source)
+            for email in sorted(page.emails):
+                if email in known_emails:
+                    add_source("email_sources", email, source)
+                    continue
+                if len(getattr(lead, "emails", [])) >= 6 or not email_relevant(email):
+                    continue
+                lead.emails.append(email)
+                known_emails.add(email)
+                add_source("email_sources", email, source)
+                emails_added += 1
+                page_emails_added += 1
+            for site_url in sorted(page.websites):
+                if site_url not in lead.websites:
+                    if len(lead.websites) >= 5:
+                        continue
+                    lead.websites.append(site_url)
+                    websites_added += 1
+                add_source("website_sources", site_url, source)
+            for canonical in sorted(page.socials):
+                soc = parse_social_url(canonical)
+                if not soc:
+                    continue
+                field = field_for_platform(soc.platform)
+                if canonical not in new_lists[field]:
+                    new_lists[field].append(canonical)
+                    proof.append(f"{label_for_platform(soc.platform)}: профиль {label_for_platform(link.platform)}")
+                    checked += 1
+                    verified += 1
+                    socials_added += 1
+                add_source("social_sources", canonical, source)
+
+        if page_phones_added:
+            add_contact_proof("Телефон: профиль компании")
+        if page_emails_added:
+            add_contact_proof("E-mail: профиль компании")
+        if websites_added:
+            add_contact_proof("Сайт: профиль компании")
+
+        for field in SOCIAL_FIELDS:
+            setattr(lead, field, new_lists[field])
+        lead.social_proof = proof
+        allowed_socials = {url for f in SOCIAL_FIELDS for url in new_lists[f]}
+        social_sources = getattr(lead, "social_sources", None) or {}
+        lead.social_sources = {k: v for k, v in social_sources.items() if k in allowed_socials}
+
         return {
             "checked": checked, "verified": verified, "rejected": rejected,
             "phones_added": phones_added, "emails_added": emails_added,
-            "socials_added": socials_added,
+            "socials_added": socials_added, "websites_added": websites_added,
         }

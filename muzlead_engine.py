@@ -122,6 +122,7 @@ class SearchEngine:
             "filtered_old": 0, "new_sorted_queries": 0,
             "social_checked": 0, "social_verified": 0, "social_rejected": 0,
             "site_phones_added": 0, "site_emails_added": 0, "site_socials_added": 0,
+            "site_websites_added": 0,
         }
         self._log = logging.getLogger("muzlead.engine")
 
@@ -501,6 +502,7 @@ class SearchEngine:
                                 self.stats["site_phones_added"] += sv.get("phones_added", 0)
                                 self.stats["site_emails_added"] += sv.get("emails_added", 0)
                                 self.stats["site_socials_added"] += sv.get("socials_added", 0)
+                                self.stats["site_websites_added"] += sv.get("websites_added", 0)
                             action, stored = self.registry.add(lead)
                             if action == "new":
                                 city_added += 1
@@ -547,12 +549,14 @@ class SearchEngine:
                     f"подтверждено {self.stats['social_verified']}, "
                     f"отклонено {self.stats['social_rejected']}."
                 )
-            if self.stats.get("site_phones_added") or self.stats.get("site_emails_added") or self.stats.get("site_socials_added"):
+            if (self.stats.get("site_phones_added") or self.stats.get("site_emails_added")
+                    or self.stats.get("site_socials_added") or self.stats.get("site_websites_added")):
                 self._logline(
-                    "С официальных сайтов добавлено: "
+                    "Из сайтов и публичных профилей добавлено: "
                     f"телефонов {self.stats['site_phones_added']}, "
                     f"e-mail {self.stats['site_emails_added']}, "
-                    f"соцсетей {self.stats['site_socials_added']}."
+                    f"соцсетей {self.stats['site_socials_added']}, "
+                    f"сайтов {self.stats['site_websites_added']}."
                 )
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
