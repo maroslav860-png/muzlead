@@ -22,6 +22,7 @@ from muzlead_browser import (
 )
 from muzlead_data import SECTORS, SECTOR_BY_KEY
 from muzlead_leads import Lead, LeadRegistry, lead_from_profile, parse_contacts
+from muzlead_social import SocialVerifier
 from muzlead_utils import (
     brand_key, is_generic_brand, new_period_cutoff, parse_created_date,
     parse_initial_state, parse_firm_profile,
@@ -110,12 +111,14 @@ class SearchEngine:
         self.registry = LeadRegistry()
         self.browser: BrowserSession | None = None
         self.http: httpx.Client | None = None
+        self.social_verifier: SocialVerifier | None = None
         self.stats = {
             "queries": 0, "markers": 0, "brands": 0, "cards_checked": 0,
             "cards_failed": 0, "duplicates_removed": 0, "skipped_known": 0,
             "filtered_phone": 0, "filtered_chain": 0, "empty_queries": 0,
             "fallback_queries": 0, "browser_queries": 0, "new_leads": 0,
             "filtered_old": 0, "new_sorted_queries": 0,
+            "social_checked": 0, "social_verified": 0, "social_rejected": 0,
         }
         self._log = logging.getLogger("muzlead.engine")
 
@@ -358,6 +361,7 @@ class SearchEngine:
         stopped = False
         try:
             self.http = self._make_http()
+            self.social_verifier = SocialVerifier()
             if self.new_period:
                 period_text = "за последние 6 месяцев" if self.new_period == "6m" else "за последний год"
                 self._logline(
@@ -486,6 +490,11 @@ class SearchEngine:
                             if self.local_only and lead.points > 5:
                                 self.stats["filtered_chain"] += 1
                                 continue
+                            if self.social_verifier is not None:
+                                sv = self.social_verifier.verify_lead(lead)
+                                self.stats["social_checked"] += sv.get("checked", 0)
+                                self.stats["social_verified"] += sv.get("verified", 0)
+                                self.stats["social_rejected"] += sv.get("rejected", 0)
                             action, stored = self.registry.add(lead)
                             if action == "new":
                                 city_added += 1
@@ -526,6 +535,12 @@ class SearchEngine:
                     f"Готово: {city_label} · всего уникальных: {len(self.registry.leads)}",
                     progress=(city_index + 1) / total_cities * 100, city=city_name,
                 )
+            if self.stats.get("social_checked"):
+                self._logline(
+                    f"Проверка соцсетей: проверено ссылок {self.stats['social_checked']}, "
+                    f"подтверждено {self.stats['social_verified']}, "
+                    f"отклонено {self.stats['social_rejected']}."
+                )
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
             self._log.exception("Критическая ошибка поиска")
@@ -537,6 +552,8 @@ class SearchEngine:
                 except Exception:
                     pass
             self._close_browser()
+            if self.social_verifier is not None:
+                self.social_verifier.close()
             if self.http is not None:
                 try:
                     self.http.close()

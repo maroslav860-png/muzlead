@@ -44,6 +44,7 @@ def lead_values(lead: Lead, number: int, multiline: bool = True) -> list:
         sep.join(lead.vk),
         sep.join(lead.instagram),
         sep.join(lead.other_social),
+        "; ".join(lead.social_proof),
         lead.rating if lead.rating is not None else "",
         lead.reviews,
         lead.points,
@@ -326,6 +327,9 @@ def write_xlsx(result: SearchResult, path: str | Path) -> None:
         ("Отфильтровано: нет телефона", str(stats.get("filtered_phone", 0))),
         ("Отфильтровано: больше 5 точек", str(stats.get("filtered_chain", 0))),
         ("Отфильтровано: старше периода", str(stats.get("filtered_old", 0))),
+        ("Ссылок соцсетей проверено", str(stats.get("social_checked", 0))),
+        ("Ссылок соцсетей подтверждено", str(stats.get("social_verified", 0))),
+        ("Ссылок соцсетей отклонено", str(stats.get("social_rejected", 0))),
         ("Время поиска, сек", str(round(result.duration_sec, 1))),
         ("Режим сбора",
          ("сортировка 2ГИС по новизне (без браузера)" if getattr(result, "new_period", None) else
@@ -340,6 +344,11 @@ def write_xlsx(result: SearchResult, path: str | Path) -> None:
          "Берётся из поля dates.created_at карточки 2ГИС — это дата появления/создания карточки в 2ГИС. "
          "Она обычно близка к реальному открытию, но может отличаться; у части старых карточек поле отсутствует. "
          "В режиме «Новые открытия» такие карточки не включаются."),
+        ("Как проверяются соцсети",
+         "В файл попадают только подтверждённые ссылки. WhatsApp и Telegram-номер — по совпадению с телефоном компании; "
+         "Telegram, ВКонтакте, YouTube, MAX и другие проверяемые страницы — по названию бренда или телефону на публичной странице; "
+         "Instagram, Facebook, TikTok и остальные — только если ссылка есть на официальном сайте компании. "
+         "Неподтверждённые ссылки удаляются из результата, их количество видно в статистике выше."),
         ("Сортировка в фильтре «Новые»", "Самые свежие даты — сверху; внутри одного периода используется обычный порядок по приоритету сфер."),
         ("Что проверить перед звонком",
          "Откройте карточку по ссылке: телефон, график и статус заведения могли измениться. "

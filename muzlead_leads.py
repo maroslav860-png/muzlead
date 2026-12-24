@@ -16,6 +16,9 @@ from muzlead_utils import (
     host_of, is_generic_brand, is_identity_domain, norm_text, normalize_phone,
     nice_website, parse_created_date, format_date_ru,
 )
+from muzlead_social import (
+    extract_social_target, field_for_platform, parse_social_url,
+)
 
 
 def _dedupe_append(target: list, values, key_func=None) -> None:
@@ -63,6 +66,7 @@ class Lead:
     domains: list[str] = field(default_factory=list)
     chain: bool = False
     opened_date: str = ""
+    social_proof: list[str] = field(default_factory=list)
 
     @property
     def points(self) -> int:
@@ -107,6 +111,10 @@ def parse_contacts(profile: dict) -> dict:
     vk: list[str] = []
     instagram: list[str] = []
     other: list[str] = []
+    social_lists = {
+        "whatsapp": whatsapp, "telegram": telegram, "vk": vk,
+        "instagram": instagram, "other_social": other,
+    }
 
     def add_phone(raw: str) -> None:
         norm = normalize_phone(raw)
@@ -114,41 +122,24 @@ def parse_contacts(profile: dict) -> dict:
             phones_norm.append(norm)
             phones.append(format_phone(norm))
 
+    def add_social(link) -> None:
+        field = field_for_platform(link.platform)
+        target = social_lists[field]
+        if link.canonical not in target:
+            target.append(link.canonical)
+
     def add_url(kind: str, url: str) -> None:
         u = clean_url(url)
         if not u:
             return
-        host = host_of(u)
-        if kind == "website":
-            if any(h in host for h in ("vk.com", "t.me", "telegram.me", "wa.me", "whatsapp.com", "instagram.com")):
-                # соцсеть вместо сайта — кладём в соответствующую колонку
-                if "vk.com" in host:
-                    kind = "vk"
-                elif "t.me" in host or "telegram" in host:
-                    kind = "telegram"
-                elif "wa.me" in host or "whatsapp" in host:
-                    kind = "whatsapp"
-                else:
-                    kind = "instagram"
-            else:
-                if u not in websites:
-                    websites.append(u)
-                return
-        if kind == "whatsapp":
-            if u not in whatsapp:
-                whatsapp.append(u)
-        elif kind == "telegram":
-            if u not in telegram:
-                telegram.append(u)
-        elif kind == "vk":
-            if u not in vk:
-                vk.append(u)
-        elif kind == "instagram":
-            if u not in instagram:
-                instagram.append(u)
-        else:
-            if u not in other:
-                other.append(u)
+        # 2ГИС иногда прячет соцсеть в прокси-ссылку сайта (tilda.ws/proxy...?target=...)
+        target = extract_social_target(u)
+        link = parse_social_url(target) if target else parse_social_url(u)
+        if link:
+            add_social(link)
+            return
+        if kind == "website" and u not in websites:
+            websites.append(u)
 
     for group in profile.get("contact_groups") or []:
         for contact in group.get("contacts") or []:
@@ -168,6 +159,11 @@ def parse_contacts(profile: dict) -> dict:
                     add_url("whatsapp", url)
                 elif text:
                     add_phone(text)
+                    norm = normalize_phone(text)
+                    if norm:
+                        link = parse_social_url(f"https://wa.me/{norm.lstrip('+')}")
+                        if link:
+                            add_social(link)
             elif ctype in ("telegram", "tg"):
                 add_url("telegram", url or text)
             elif ctype in ("vkontakte", "vk", "вконтакте"):
@@ -178,19 +174,9 @@ def parse_contacts(profile: dict) -> dict:
                             "viber", "skype", "threads", "dzen", "rutube", "pinterest", "linkedin"):
                 add_url("other", url or text)
             else:
-                # Неизвестный тип: если это ссылка — раскладываем по домену.
+                # Неизвестный тип: принимаем только если это ссылка на известную соцсеть.
                 if url and (url.startswith("http") or "." in url):
-                    host = host_of(url)
-                    if "wa.me" in host or "whatsapp" in host:
-                        add_url("whatsapp", url)
-                    elif "t.me" in host or "telegram" in host:
-                        add_url("telegram", url)
-                    elif "vk.com" in host:
-                        add_url("vk", url)
-                    elif "instagram.com" in host:
-                        add_url("instagram", url)
-                    else:
-                        add_url("other", url)
+                    add_url("other", url)
 
     domains: list[str] = []
     for site in websites:
@@ -416,6 +402,7 @@ class LeadRegistry:
         _dedupe_append(old.cities, new.cities)
         _dedupe_append(old.addresses, new.addresses)
         _dedupe_append(old.features, new.features, norm_text)
+        _dedupe_append(old.social_proof, new.social_proof, str.lower)
         if len(old.features) > 12:
             old.features = old.features[:12]
         old.domains = []
