@@ -93,8 +93,9 @@ def build_query_plan(sector_keys: list[str]) -> list[tuple[str, str]]:
 
 
 class SearchEngine:
-    BATCH_SIZE = 5
-    MAX_WORKERS = 5
+    BATCH_SIZE = 10
+    MAX_WORKERS = 10
+    VERIFY_WORKERS = 8
 
     def __init__(self, cities: list[dict], sector_keys: list[str], limit: int = 100,
                  only_phone: bool = True, local_only: bool = False,
@@ -121,6 +122,8 @@ class SearchEngine:
         self.browser: BrowserSession | None = None
         self.http: httpx.Client | None = None
         self.social_verifier: SocialVerifier | None = None
+        self.verify_executor: ThreadPoolExecutor | None = None
+        self._last_store_save = 0.0
         self.stats = {
             "queries": 0, "markers": 0, "brands": 0, "cards_checked": 0,
             "cards_failed": 0, "duplicates_removed": 0, "skipped_known": 0,
@@ -150,18 +153,31 @@ class SearchEngine:
     def _make_http(self) -> httpx.Client:
         return httpx.Client(
             headers={"User-Agent": USER_AGENT, "Accept-Language": "ru-RU,ru;q=0.9"},
-            timeout=httpx.Timeout(18.0, connect=8.0),
+            timeout=httpx.Timeout(12.0, connect=5.0),
             follow_redirects=True,
-            limits=httpx.Limits(max_connections=12, max_keepalive_connections=8),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
         )
 
-    def _save_store(self) -> None:
+    def _save_store(self, force: bool = False) -> None:
         if self.store is None:
+            return
+        now = time.time()
+        if not force and now - self._last_store_save < 8.0:
             return
         try:
             self.store.save_leads(self.registry.leads)
+            self._last_store_save = now
         except Exception as exc:
             self._log.warning("Не удалось сохранить накопленную базу: %s", exc)
+
+    def _apply_verify_stats(self, sv: dict) -> None:
+        self.stats["social_checked"] += sv.get("checked", 0)
+        self.stats["social_verified"] += sv.get("verified", 0)
+        self.stats["social_rejected"] += sv.get("rejected", 0)
+        self.stats["site_phones_added"] += sv.get("phones_added", 0)
+        self.stats["site_emails_added"] += sv.get("emails_added", 0)
+        self.stats["site_socials_added"] += sv.get("socials_added", 0)
+        self.stats["site_websites_added"] += sv.get("websites_added", 0)
 
     def _city_existing(self, city_name: str) -> int:
         target = norm_text(city_name)
@@ -214,24 +230,18 @@ class SearchEngine:
         leads.sort(key=lambda l: (0 if l.phones else 1, norm_text(l.brand)))
         cap = max(5, min(self.limit // 2, 1000))
         added = merged = 0
-        for lead in leads:
-            if self._stopped() or added >= cap:
-                break
+
+        def process_lead(lead: Lead) -> None:
+            nonlocal added, merged
             if self.only_phone and not lead.phones:
-                continue
-            try:
-                self.social_verifier.verify_lead(lead)
-            except Exception:
-                self._log.exception("Ошибка проверки контактов OpenStreetMap")
-            if self.only_phone and not lead.phones:
-                continue
+                return
             if not (lead.phones or lead.emails or lead.websites or lead.whatsapp
                     or lead.telegram or lead.vk or lead.instagram or lead.other_social):
-                continue
+                return
             try:
                 action, saved = self.registry.add(lead)
             except Exception:
-                continue
+                return
             if action == "new":
                 added += 1
                 self.stats["new_leads"] += 1
@@ -241,6 +251,37 @@ class SearchEngine:
                 merged += 1
                 self.stats["osm_merged"] += 1
                 self.emit("lead_update", {"lead": saved.display(), "stats": self._stats_view()})
+
+        index = 0
+        while index < len(leads) and added < cap and not self._stopped():
+            chunk = leads[index:index + 20]
+            index += 20
+            if self.social_verifier is not None and self.verify_executor is not None:
+                futures = {
+                    self.verify_executor.submit(self.social_verifier.verify_lead, lead): lead
+                    for lead in chunk
+                }
+                for fut in as_completed(futures):
+                    if self._stopped() or added >= cap:
+                        break
+                    lead = futures[fut]
+                    try:
+                        sv = fut.result()
+                    except Exception:
+                        self._log.exception("Ошибка проверки контактов OpenStreetMap")
+                        continue
+                    self._apply_verify_stats(sv)
+                    process_lead(lead)
+            else:
+                for lead in chunk:
+                    if self._stopped() or added >= cap:
+                        break
+                    if self.social_verifier is not None:
+                        try:
+                            self._apply_verify_stats(self.social_verifier.verify_lead(lead))
+                        except Exception:
+                            self._log.exception("Ошибка проверки контактов OpenStreetMap")
+                    process_lead(lead)
         self._logline(
             f"OpenStreetMap · {city_label}: организаций с контактами {len(leads)}, "
             f"новых +{added}, объединено с базой {merged}."
@@ -463,6 +504,7 @@ class SearchEngine:
             started_at=started_wall, new_period=self.new_period, cutoff_date=self.cutoff_date,
         )
         executor: ThreadPoolExecutor | None = None
+        verify_executor: ThreadPoolExecutor | None = None
         error = ""
         stopped = False
         try:
@@ -511,6 +553,8 @@ class SearchEngine:
             elif not self.new_period:
                 self._logline("Облегчённый режим без браузера.")
             executor = ThreadPoolExecutor(max_workers=self.MAX_WORKERS, thread_name_prefix="muzlead-http")
+            verify_executor = ThreadPoolExecutor(max_workers=self.VERIFY_WORKERS, thread_name_prefix="muzlead-verify")
+            self.verify_executor = verify_executor
             plan = build_query_plan(self.sector_keys)
             if not plan:
                 raise RuntimeError("Не выбрано ни одной сферы поиска")
@@ -591,6 +635,21 @@ class SearchEngine:
 
                     added_this_query = 0
                     merged_this_query = 0
+
+                    def register_lead(lead: Lead) -> None:
+                        nonlocal added_this_query, merged_this_query, city_added, city_total
+                        action, stored = self.registry.add(lead)
+                        if action == "new":
+                            city_added += 1
+                            city_total += 1
+                            added_this_query += 1
+                            self.stats["new_leads"] += 1
+                            self.emit("lead_new", {"lead": stored.display(), "stats": self._stats_view()})
+                        else:
+                            merged_this_query += 1
+                            self.stats["duplicates_removed"] += 1
+                            self.emit("lead_update", {"lead": stored.display(), "stats": self._stats_view()})
+
                     for start in range(0, len(candidates), self.BATCH_SIZE):
                         if self._stopped():
                             stopped = True
@@ -599,6 +658,7 @@ class SearchEngine:
                             break
                         batch = candidates[start:start + self.BATCH_SIZE]
                         futures = {executor.submit(self._fetch_firm, city, cand): cand for cand in batch}
+                        batch_leads: list[Lead] = []
                         for fut in as_completed(futures):
                             cand = futures[fut]
                             if self._stopped():
@@ -632,26 +692,46 @@ class SearchEngine:
                             if self.local_only and lead.points > 5:
                                 self.stats["filtered_chain"] += 1
                                 continue
-                            if self.social_verifier is not None:
-                                sv = self.social_verifier.verify_lead(lead)
-                                self.stats["social_checked"] += sv.get("checked", 0)
-                                self.stats["social_verified"] += sv.get("verified", 0)
-                                self.stats["social_rejected"] += sv.get("rejected", 0)
-                                self.stats["site_phones_added"] += sv.get("phones_added", 0)
-                                self.stats["site_emails_added"] += sv.get("emails_added", 0)
-                                self.stats["site_socials_added"] += sv.get("socials_added", 0)
-                                self.stats["site_websites_added"] += sv.get("websites_added", 0)
-                            action, stored = self.registry.add(lead)
-                            if action == "new":
-                                city_added += 1
-                                city_total += 1
-                                added_this_query += 1
-                                self.stats["new_leads"] += 1
-                                self.emit("lead_new", {"lead": stored.display(), "stats": self._stats_view()})
-                            else:
-                                merged_this_query += 1
-                                self.stats["duplicates_removed"] += 1
-                                self.emit("lead_update", {"lead": stored.display(), "stats": self._stats_view()})
+                            batch_leads.append(lead)
+                        if stopped:
+                            break
+                        if not batch_leads:
+                            continue
+                        slots = min(
+                            len(batch_leads),
+                            max(0, self.limit - city_total),
+                            max(0, city_per_query_cap - added_this_query),
+                        )
+                        if slots <= 0:
+                            continue
+                        verify_batch = batch_leads[:slots]
+                        if self.social_verifier is not None and verify_executor is not None:
+                            vfutures = {
+                                verify_executor.submit(self.social_verifier.verify_lead, lead): lead
+                                for lead in verify_batch
+                            }
+                            for vf in as_completed(vfutures):
+                                if self._stopped():
+                                    stopped = True
+                                    break
+                                if city_total >= self.limit or added_this_query >= city_per_query_cap:
+                                    break
+                                lead = vfutures[vf]
+                                try:
+                                    sv = vf.result()
+                                except Exception as exc:
+                                    self._log.debug("Ошибка проверки контактов: %s", exc)
+                                    continue
+                                self._apply_verify_stats(sv)
+                                register_lead(lead)
+                        else:
+                            for lead in verify_batch:
+                                if self._stopped():
+                                    stopped = True
+                                    break
+                                if city_total >= self.limit or added_this_query >= city_per_query_cap:
+                                    break
+                                register_lead(lead)
                     if self._stopped():
                         stopped = True
                         break
@@ -679,6 +759,8 @@ class SearchEngine:
                         self._logline(f"{city_label}: лимит {self.limit} компаний достигнут, новых за запуск +{city_added}.")
                 if not stopped and self.osm_enabled:
                     self._import_osm_city(city, city_name, city_label)
+                if not stopped:
+                    self._save_store(force=True)
                 if stopped:
                     break
                 self._status(
@@ -710,6 +792,12 @@ class SearchEngine:
                     executor.shutdown(wait=not stopped, cancel_futures=True)
                 except Exception:
                     pass
+            if verify_executor is not None:
+                try:
+                    verify_executor.shutdown(wait=True, cancel_futures=True)
+                except Exception:
+                    pass
+            self.verify_executor = None
             self._close_browser()
             if self.social_verifier is not None:
                 self.social_verifier.close()
@@ -727,7 +815,7 @@ class SearchEngine:
         result.error = error
         result.duration_sec = time.time() - t0
         result.fallback_used = self.stats.get("fallback_queries", 0) > 0
-        self._save_store()
+        self._save_store(force=True)
         return result
 
     def _stats_view(self) -> dict:

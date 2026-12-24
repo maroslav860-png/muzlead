@@ -279,7 +279,7 @@ class BrowserSession:
 
     def fetch_markers_for_query(self, city_alias: str, query: str,
                                 lon: float | None = None, lat: float | None = None,
-                                zoom: int | None = None, timeout: float = 32.0) -> dict:
+                                zoom: int | None = None, timeout: float = 22.0) -> dict:
         return self.fetch_markers(search_url(city_alias, query, lon, lat, zoom), timeout=timeout, expected_q=query)
 
     def close(self) -> None:

@@ -554,12 +554,12 @@ def _phone_suffixes(lead) -> set[str]:
 
 
 class SocialVerifier:
-    def __init__(self, timeout: float = 8.0):
+    def __init__(self, timeout: float = 6.0):
         self.client = httpx.Client(
             headers={"User-Agent": SOCIAL_UA, "Accept-Language": "ru-RU,ru;q=0.9"},
-            timeout=httpx.Timeout(timeout, connect=5.0),
+            timeout=httpx.Timeout(timeout, connect=4.0),
             follow_redirects=True,
-            limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
         )
         self._page_cache: dict[str, PageData] = {}
         self._site_cache: dict[str, SiteData] = {}
