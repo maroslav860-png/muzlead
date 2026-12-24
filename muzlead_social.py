@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 import httpx
 
 from muzlead_data import GENERIC_WORDS
-from muzlead_utils import clean_url, host_of, normalize_phone
+from muzlead_utils import clean_url, format_phone, host_of, normalize_phone
 
 
 SOCIAL_UA = (
@@ -66,6 +66,33 @@ class PageData:
     tokens: set[str] = field(default_factory=set)
 
 
+@dataclass
+class SiteData:
+    links: set[str] = field(default_factory=set)
+    phones: set[str] = field(default_factory=set)
+    emails: set[str] = field(default_factory=set)
+
+
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+PHONE_RE = re.compile(r"(?<!\d)(?:\+7|8)[\s\-\(\)]*\d{3}[\s\-\)]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?!\d)")
+
+
+def _clean_email(raw: str) -> str:
+    e = (raw or "").strip().strip(".,;:()[]<>").lower()
+    if not e or e.count("@") != 1:
+        return ""
+    local, domain = e.split("@", 1)
+    if not local or "." not in domain:
+        return ""
+    if domain.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".css", ".js", ".woff", ".woff2")):
+        return ""
+    if domain in ("example.com", "example.ru", "example.org", "yourcompany.com", "your-domain.com", "domain.com", "site.com", "sentry.io", "wixpress.com") or "sentry" in domain:
+        return ""
+    if local.startswith("u002f") or len(e) > 100:
+        return ""
+    return e
+
+
 def label_for_platform(platform: str) -> str:
     return PLATFORM_LABELS.get(platform, "Соцсеть")
 
@@ -78,6 +105,13 @@ def field_for_platform(platform: str) -> str:
 
 def _digits(raw: str) -> str:
     return re.sub(r"\D", "", raw or "")
+
+
+def _base_domain(host: str) -> str:
+    parts = [p for p in (host or "").lower().strip(".").split(".") if p]
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return parts[0] if parts else ""
 
 
 def _phone_from_text(raw: str) -> str:
@@ -429,7 +463,7 @@ class SocialVerifier:
             limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
         )
         self._page_cache: dict[str, PageData] = {}
-        self._site_cache: dict[str, set[str]] = {}
+        self._site_cache: dict[str, SiteData] = {}
         self._cache_lock = threading.Lock()
 
     def close(self) -> None:
@@ -500,16 +534,61 @@ class SocialVerifier:
                 break
         return result
 
-    def _fetch_site_links(self, url: str) -> set[str]:
+    def _parse_site_page(self, html: str, base_url: str, data: SiteData) -> None:
+        if not html:
+            return
+        hrefs: list[str] = []
+        for m in re.finditer(r'''href\s*=\s*["']([^"']+)["']''', html, re.I):
+            href = html_lib.unescape(m.group(1).strip())
+            if not href or href.startswith(("#", "javascript:")):
+                continue
+            hrefs.append(href)
+        for href in hrefs:
+            low = href.lower()
+            if low.startswith("mailto:"):
+                email = _clean_email(href[7:].split("?", 1)[0])
+                if email:
+                    data.emails.add(email)
+                continue
+            if low.startswith("tel:"):
+                norm = normalize_phone(href[4:])
+                if norm:
+                    data.phones.add(norm)
+                continue
+            try:
+                absolute = urljoin(base_url, href)
+            except Exception:
+                continue
+            link = parse_social_url(absolute)
+            if link:
+                data.links.add(link.canonical)
+
+        for m in EMAIL_RE.finditer(html):
+            email = _clean_email(m.group(0))
+            if email:
+                data.emails.add(email)
+        # телефоны ищем в видимом тексте, чтобы не ловить случайные числа из скриптов
+        visible = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", " ", html, flags=re.S | re.I)
+        visible = re.sub(r"<[^>]+>", " ", visible)
+        for m in PHONE_RE.finditer(html_lib.unescape(visible)):
+            norm = normalize_phone(m.group(0))
+            if norm:
+                data.phones.add(norm)
+
+    def _fetch_site_data(self, url: str) -> SiteData:
         with self._cache_lock:
             cached = self._site_cache.get(url)
         if cached is not None:
             return cached
-        links: set[str] = set()
+        data = SiteData()
         try:
             resp = self.client.get(url)
             if resp.status_code == 200 and "html" in (resp.headers.get("content-type", "").lower()):
                 base = str(resp.url)
+                self._parse_site_page(resp.text, base, data)
+                # Ищем страницу контактов на том же домене и забираем её тоже.
+                base_host = host_of(base)
+                contact_urls: list[str] = []
                 for m in re.finditer(r'''href\s*=\s*["']([^"']+)["']''', resp.text, re.I):
                     href = html_lib.unescape(m.group(1).strip())
                     if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
@@ -518,34 +597,44 @@ class SocialVerifier:
                         absolute = urljoin(base, href)
                     except Exception:
                         continue
-                    link = parse_social_url(absolute)
-                    if link:
-                        links.add(link.canonical)
+                    if host_of(absolute) != base_host:
+                        continue
+                    path = urlparse(absolute).path.lower()
+                    if any(x in path for x in ("contact", "kontakt", "kontakti", "contacts", "kontakty", "svyaz", "feedback")):
+                        clean = absolute.split("#", 1)[0]
+                        if clean.rstrip("/") != base.rstrip("/") and clean not in contact_urls:
+                            contact_urls.append(clean)
+                for cu in contact_urls[:2]:
+                    try:
+                        r2 = self.client.get(cu)
+                        if r2.status_code == 200 and "html" in (r2.headers.get("content-type", "").lower()):
+                            self._parse_site_page(r2.text, str(r2.url), data)
+                    except Exception:
+                        continue
         except Exception:
             pass
         with self._cache_lock:
-            self._site_cache[url] = links
-        return links
+            self._site_cache[url] = data
+        return data
 
-    def _cross_links(self, lead) -> set[str]:
-        links: set[str] = set()
+    def _site_data(self, lead) -> SiteData:
+        out = SiteData()
         for site in self._site_candidates(lead):
-            links |= self._fetch_site_links(site)
-        return links
+            data = self._fetch_site_data(site)
+            out.links |= data.links
+            out.phones |= data.phones
+            out.emails |= data.emails
+        return out
 
     def verify_lead(self, lead) -> dict:
-        """Проверяет соцсети компании. Неподтверждённые ссылки удаляются из записи."""
+        """Проверяет соцсети и добирает контакты с официального сайта компании."""
+        site = self._site_data(lead)
         raw_items: list[tuple[str, str, SocialLink]] = []
         for field in SOCIAL_FIELDS:
             for raw in getattr(lead, field, []) or []:
                 link = parse_social_url(raw)
                 if link:
                     raw_items.append((field, raw, link))
-        if not raw_items:
-            for field in SOCIAL_FIELDS:
-                if getattr(lead, field, None):
-                    setattr(lead, field, [])
-            return {"checked": 0, "verified": 0, "rejected": 0}
 
         unique: list[SocialLink] = []
         seen: set[str] = set()
@@ -558,7 +647,6 @@ class SocialVerifier:
         new_lists: dict[str, list[str]] = {f: [] for f in SOCIAL_FIELDS}
         proof: list[str] = []
         checked = verified = rejected = 0
-        cross_links: set[str] | None = None
         lead_phones = set(getattr(lead, "phones_norm", []) or [])
 
         for link in unique:
@@ -568,15 +656,14 @@ class SocialVerifier:
                 phone_norm = normalize_phone(link.phone)
                 if phone_norm and phone_norm in lead_phones:
                     method = "телефон"
+                elif phone_norm and phone_norm in site.phones:
+                    method = "сайт компании"
             if not method and link.kind == "profile" and link.platform not in ("instagram", "facebook", "tiktok", "whatsapp"):
                 page = self._fetch_page(link.canonical, link.platform)
                 if self._page_matches(lead, page):
                     method = "страница компании"
-            if not method:
-                if cross_links is None:
-                    cross_links = self._cross_links(lead)
-                if link.canonical in cross_links:
-                    method = "сайт компании"
+            if not method and link.canonical in site.links:
+                method = "сайт компании"
             if method:
                 field = field_for_platform(link.platform)
                 if link.canonical not in new_lists[field]:
@@ -586,7 +673,69 @@ class SocialVerifier:
             else:
                 rejected += 1
 
+        # Соцсети, которых не было в 2ГИС, но которые стоят на официальном сайте.
+        processed = {link.canonical for link in unique}
+        socials_added = 0
+        for canonical in sorted(site.links):
+            if canonical in processed:
+                continue
+            link = parse_social_url(canonical)
+            if not link:
+                continue
+            field = field_for_platform(link.platform)
+            if canonical not in new_lists[field]:
+                new_lists[field].append(canonical)
+                proof.append(f"{label_for_platform(link.platform)}: сайт компании")
+                checked += 1
+                verified += 1
+                socials_added += 1
+
         for field in SOCIAL_FIELDS:
             setattr(lead, field, new_lists[field])
         lead.social_proof = proof
-        return {"checked": checked, "verified": verified, "rejected": rejected}
+
+        def add_contact_proof(text: str) -> None:
+            current = list(getattr(lead, "contact_proof", []) or [])
+            if text not in current:
+                current.append(text)
+            lead.contact_proof = current
+
+        phones_added = 0
+        for norm in sorted(site.phones):
+            if norm in lead.phones_norm:
+                continue
+            if len(lead.phones_norm) >= 8:
+                break
+            lead.phones_norm.append(norm)
+            lead.phones.append(format_phone(norm))
+            phones_added += 1
+        if phones_added:
+            add_contact_proof("Телефон: сайт компании")
+
+        emails_added = 0
+        known_emails = {e.lower() for e in getattr(lead, "emails", [])}
+        site_bases = {_base_domain(host_of(site)) for site in self._site_candidates(lead) if host_of(site)}
+        brand_needles = set(_brand_tokens(lead)) | set(_brand_variants(lead))
+        for email in sorted(site.emails):
+            if email in known_emails:
+                continue
+            if len(getattr(lead, "emails", [])) >= 6:
+                break
+            local, _, domain = email.partition("@")
+            relevant = _base_domain(domain) in site_bases
+            if not relevant:
+                local_compact = re.sub(r"[^0-9a-zа-я]+", "", local.lower().replace("ё", "е"))
+                relevant = any(len(n) >= 4 and (n in local_compact or n in domain) for n in brand_needles)
+            if not relevant:
+                continue
+            lead.emails.append(email)
+            known_emails.add(email)
+            emails_added += 1
+        if emails_added:
+            add_contact_proof("E-mail: сайт компании")
+
+        return {
+            "checked": checked, "verified": verified, "rejected": rejected,
+            "phones_added": phones_added, "emails_added": emails_added,
+            "socials_added": socials_added,
+        }

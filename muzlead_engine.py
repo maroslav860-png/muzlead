@@ -71,6 +71,7 @@ def build_query_plan(sector_keys: list[str]) -> list[tuple[str, str]]:
         lists.append((key, list(sector.get("queries") or [])))
     plan: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
+    seen_queries: set[str] = set()
     depth = 0
     while True:
         added = False
@@ -78,8 +79,9 @@ def build_query_plan(sector_keys: list[str]) -> list[tuple[str, str]]:
             if depth < len(queries):
                 q = queries[depth]
                 item = (q, key)
-                if item not in seen:
+                if item not in seen and q not in seen_queries:
                     seen.add(item)
+                    seen_queries.add(q)
                     plan.append(item)
                 added = True
         if not added:
@@ -119,6 +121,7 @@ class SearchEngine:
             "fallback_queries": 0, "browser_queries": 0, "new_leads": 0,
             "filtered_old": 0, "new_sorted_queries": 0,
             "social_checked": 0, "social_verified": 0, "social_rejected": 0,
+            "site_phones_added": 0, "site_emails_added": 0, "site_socials_added": 0,
         }
         self._log = logging.getLogger("muzlead.engine")
 
@@ -495,6 +498,9 @@ class SearchEngine:
                                 self.stats["social_checked"] += sv.get("checked", 0)
                                 self.stats["social_verified"] += sv.get("verified", 0)
                                 self.stats["social_rejected"] += sv.get("rejected", 0)
+                                self.stats["site_phones_added"] += sv.get("phones_added", 0)
+                                self.stats["site_emails_added"] += sv.get("emails_added", 0)
+                                self.stats["site_socials_added"] += sv.get("socials_added", 0)
                             action, stored = self.registry.add(lead)
                             if action == "new":
                                 city_added += 1
@@ -540,6 +546,13 @@ class SearchEngine:
                     f"Проверка соцсетей: проверено ссылок {self.stats['social_checked']}, "
                     f"подтверждено {self.stats['social_verified']}, "
                     f"отклонено {self.stats['social_rejected']}."
+                )
+            if self.stats.get("site_phones_added") or self.stats.get("site_emails_added") or self.stats.get("site_socials_added"):
+                self._logline(
+                    "С официальных сайтов добавлено: "
+                    f"телефонов {self.stats['site_phones_added']}, "
+                    f"e-mail {self.stats['site_emails_added']}, "
+                    f"соцсетей {self.stats['site_socials_added']}."
                 )
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"

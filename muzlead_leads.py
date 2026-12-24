@@ -67,6 +67,7 @@ class Lead:
     chain: bool = False
     opened_date: str = ""
     social_proof: list[str] = field(default_factory=list)
+    contact_proof: list[str] = field(default_factory=list)
 
     @property
     def points(self) -> int:
@@ -403,6 +404,7 @@ class LeadRegistry:
         _dedupe_append(old.addresses, new.addresses)
         _dedupe_append(old.features, new.features, norm_text)
         _dedupe_append(old.social_proof, new.social_proof, str.lower)
+        _dedupe_append(old.contact_proof, new.contact_proof, str.lower)
         if len(old.features) > 12:
             old.features = old.features[:12]
         old.domains = []

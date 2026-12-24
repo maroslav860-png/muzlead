@@ -136,7 +136,7 @@ class MuzLeadApp:
             limit = int(data.get("limit", DEFAULT_LIMIT))
         except Exception:
             limit = DEFAULT_LIMIT
-        self.limit_var.set(str(max(1, min(1000, limit))))
+        self.limit_var.set(str(max(1, min(3000, limit))))
         self.only_phone_var.set(bool(data.get("only_phone", True)))
         self.local_only_var.set(bool(data.get("local_only", False)))
         n6 = bool(data.get("new_6m", False))
@@ -164,7 +164,7 @@ class MuzLeadApp:
             value = int(str(self.limit_var.get()).strip())
         except Exception:
             return None
-        if value < 1 or value > 1000:
+        if value < 1 or value > 3000:
             return None
         return value
 
@@ -387,12 +387,16 @@ class MuzLeadApp:
 
         # 3. Лимит и фильтры
         tk.Frame(inner, bg=PANEL, height=6).pack()
-        self._section_label(inner, "3. Лимит и фильтры")
+        limit_head = tk.Frame(inner, bg=PANEL)
+        limit_head.pack(fill="x", pady=(0, 5))
+        tk.Label(limit_head, text="3. Лимит и фильтры", font=("Segoe UI", 11, "bold"), fg=INK, bg=PANEL).pack(side="left")
+        max_btn = self._button(limit_head, "Максимум: все сферы, 1000", self._apply_max_preset, kind="link", font_size=8)
+        max_btn.pack(side="right", pady=(1, 0))
         limit_row = tk.Frame(inner, bg=PANEL)
         limit_row.pack(fill="x", pady=(0, 3))
         tk.Label(limit_row, text="Компаний на каждый город", font=("Segoe UI", 9), fg=INK, bg=PANEL).pack(side="left")
         self.limit_spin = tk.Spinbox(
-            limit_row, from_=1, to=1000, textvariable=self.limit_var, width=6,
+            limit_row, from_=1, to=3000, textvariable=self.limit_var, width=6,
             font=("Segoe UI", 10, "bold"), justify="center", bg="#FBF8F2", fg=INK,
             relief="flat", highlightthickness=1, highlightbackground=LINE, highlightcolor=GREEN,
             buttonbackground="#E8E1D4", command=self._clamp_limit_spin,
@@ -625,7 +629,16 @@ class MuzLeadApp:
             value = int(str(self.limit_var.get()).strip())
         except Exception:
             value = DEFAULT_LIMIT
-        self.limit_var.set(str(max(1, min(1000, value))))
+        self.limit_var.set(str(max(1, min(3000, value))))
+
+    def _apply_max_preset(self) -> None:
+        for sector in SECTORS:
+            self.sector_vars[sector["key"]].set(True)
+        self.limit_var.set("1000")
+        self._append_log(
+            "Максимальный режим: выбраны все 15 сфер, лимит 1000 компаний на город. "
+            "Поиск может занять продолжительное время."
+        )
 
     def _on_new_6m(self) -> None:
         if self.new_6m_var.get():
@@ -648,7 +661,7 @@ class MuzLeadApp:
             return
         limit = self._limit_value()
         if limit is None:
-            messagebox.showwarning("Неверный лимит", "Укажите целое число компаний от 1 до 1000.", parent=self.root)
+            messagebox.showwarning("Неверный лимит", "Укажите целое число компаний от 1 до 3000.", parent=self.root)
             self.limit_spin.focus_set()
             return
         self.limit_var.set(str(limit))

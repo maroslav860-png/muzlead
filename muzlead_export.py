@@ -45,6 +45,7 @@ def lead_values(lead: Lead, number: int, multiline: bool = True) -> list:
         sep.join(lead.instagram),
         sep.join(lead.other_social),
         "; ".join(lead.social_proof),
+        "; ".join(lead.contact_proof),
         lead.rating if lead.rating is not None else "",
         lead.reviews,
         lead.points,
@@ -330,6 +331,9 @@ def write_xlsx(result: SearchResult, path: str | Path) -> None:
         ("Ссылок соцсетей проверено", str(stats.get("social_checked", 0))),
         ("Ссылок соцсетей подтверждено", str(stats.get("social_verified", 0))),
         ("Ссылок соцсетей отклонено", str(stats.get("social_rejected", 0))),
+        ("С сайтов добавлено телефонов", str(stats.get("site_phones_added", 0))),
+        ("С сайтов добавлено e-mail", str(stats.get("site_emails_added", 0))),
+        ("С сайтов добавлено соцсетей", str(stats.get("site_socials_added", 0))),
         ("Время поиска, сек", str(round(result.duration_sec, 1))),
         ("Режим сбора",
          ("сортировка 2ГИС по новизне (без браузера)" if getattr(result, "new_period", None) else
@@ -349,6 +353,10 @@ def write_xlsx(result: SearchResult, path: str | Path) -> None:
          "Telegram, ВКонтакте, YouTube, MAX и другие проверяемые страницы — по названию бренда или телефону на публичной странице; "
          "Instagram, Facebook, TikTok и остальные — только если ссылка есть на официальном сайте компании. "
          "Неподтверждённые ссылки удаляются из результата, их количество видно в статистике выше."),
+        ("Контакты с официальных сайтов",
+         "С сайта компании (если он указан в 2ГИС и не является агрегатором/формой записи) дополнительно собираются "
+         "телефоны, e-mail и ссылки на соцсети. Они добавляются в общие колонки, а в колонке «Доп. контакты с сайта» "
+         "указано, что именно найдено на сайте. Это увеличивает полноту контактов; при сомнении откройте сайт по ссылке."),
         ("Сортировка в фильтре «Новые»", "Самые свежие даты — сверху; внутри одного периода используется обычный порядок по приоритету сфер."),
         ("Что проверить перед звонком",
          "Откройте карточку по ссылке: телефон, график и статус заведения могли измениться. "
